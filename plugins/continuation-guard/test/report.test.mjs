@@ -184,3 +184,16 @@ test('queue table preserves dependency prefix, missing priority, real waiting re
  assert.match(t,/\| 5 \| \*\*TEST-01\*\* — Настройки \| P0 \| в очереди \|/);
  assert.match(t,/\| Без позиции \| ID: \*\*three\*\* — Память \|/);
 });
+
+test('partial planning: scope alone preserves actual queue; missing scope preserves checkpoint and skips progress subprocess',async()=>{
+ const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-partial-planning-'));try{
+  const dir=path.join(repo,'plans');await fs.mkdir(dir);
+  const sc=path.join(dir,'progress_scope.json'),wf=path.join(dir,'workflow_state.md');
+  await fs.writeFile(sc,JSON.stringify(scope));let calls=0;
+  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',progressFn:async()=>{calls++;return progress;}});
+  const a=await r.generate('root',undefined,1);assert.match(a,/Контрольная точка отсутствует/);assert.match(a,/Полная очередь \(3\)/);assert.equal(calls,1);
+  await fs.rm(sc);await fs.writeFile(wf,'Human gate: none\nRecent results:\n- Исправлены 2 ошибки.');
+  const b=await r.generate('root',undefined,2);assert.match(b,/Исправлены 2 ошибки/);assert.match(b,/Полная очередь:\*\* не подтверждена/);assert.equal(calls,1);
+  await fs.writeFile(sc,JSON.stringify(scope));const c=await r.generate('root',undefined,3);assert.match(c,/Полная очередь \(3\)/);assert.equal(calls,2);r.reset();
+ }finally{await fs.rm(repo,{recursive:true,force:true})}
+});

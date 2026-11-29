@@ -39,13 +39,13 @@ test('attempt limit, cooldown, idle and completion dedupe',()=>{
 });
 
 async function harness({statusText=status,scope=baseScope(),permissions=[],startTime=100000,
-  waitFn=async()=>{},promptFn=null,listFn=async()=>({items:[],cursor:{next:null}}),guardConfig={},reportFixture=false}={}){
+  waitFn=async()=>{},promptFn=null,listFn=async()=>({items:[],cursor:{next:null}}),guardConfig={},reportFixture=false,configMode="merged",noScope=false,noCheckpoint=false}={}){
   const repo=await fs.mkdtemp(path.join(os.tmpdir(),'guard-v4-test-'));
   const sub=path.join(repo,'plans');await fs.mkdir(sub);
-  await fs.writeFile(path.join(sub,'workflow_state.md'),statusText);
-  await fs.writeFile(path.join(sub,'progress_scope.json'),JSON.stringify(scope));
+  if(!noCheckpoint)await fs.writeFile(path.join(sub,'workflow_state.md'),statusText);
+  if(!noScope)await fs.writeFile(path.join(sub,'progress_scope.json'),JSON.stringify(scope));
   const pluginDir=path.join(repo,'guard');await fs.mkdir(pluginDir);
-  await fs.writeFile(path.join(pluginDir,'config.json'),JSON.stringify({...config,...guardConfig}));
+  if(configMode!=='missing')await fs.writeFile(path.join(pluginDir,'config.json'),JSON.stringify(configMode==='exact'?guardConfig:{...config,...guardConfig}));
   let now=startTime;
   const hooks={};const store=new Map();const admissions=[];const logs=[];
   const info={id:'ses_root',agent:'Orchestrator',location:{directory:repo}};
@@ -749,17 +749,43 @@ test('v4.0.1: exact tool signature survives every normal context; missing report
  }finally{await h.cleanup()}
 });
 
-test('public guard requires explicit enablement, including missing or partial config',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'guard-public-opt-in-'));
- try{
-  const logs=[];
-  for(const config of [null,{}, {reportEnabled:true}, {enabled:false}]){
-   const file=path.join(repo,'config.json');
-   if(config===null)await fs.rm(file,{force:true});else await fs.writeFile(file,JSON.stringify(config));
-   // Deliberately omit storage, hooks, and event capabilities: disabled guard must not register anything.
-   const guard=await startGuard({location:{directory:repo}},{pluginDir:repo,logger:async e=>logs.push(e),setIntervalFn:()=>{throw Error('disabled guard scheduled polling')}});
-   const dispose=await guard.init();await dispose();
-  }
-  assert.deepEqual(logs,Array(4).fill('plugin-disabled'));
- }finally{await fs.rm(repo,{recursive:true,force:true})}
+test('public defaults enable real continuation and report registration with absent/partial/shipped config',async()=>{
+ const shipped=JSON.parse(await fs.readFile(new URL('../config.json',import.meta.url),'utf8'));
+ assert.equal(shipped.enabled,true);assert.equal(shipped.reportEnabled,true);
+ for(const opt of [{configMode:'missing'},{configMode:'exact',guardConfig:{}},{configMode:'exact',guardConfig:shipped}]){
+  const h=await harness({...opt,reportFixture:true});try{
+   assert.ok(h.reportTool);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
+   h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
+  }finally{await h.cleanup()}
+ }
+});
+test('explicit opt-out of both functions registers nothing',async()=>{
+ const h=await harness({guardConfig:{enabled:false,reportEnabled:false},reportFixture:true});try{
+  assert.equal(h.reportTool,undefined);assert.equal(h.hooks.context,undefined);assert.ok(h.logs.some(x=>x.e==='plugin-disabled'));
+ }finally{await h.cleanup()}
+});
+test('report-only mode works without queue and never wakes or arms',async()=>{
+ const h=await harness({guardConfig:{enabled:false},reportFixture:true,noScope:true,statusText:'Task: Радио\nProduction: 1.2.3 — Работает радио.\nHuman gate: none\nRecent results:\n- Удалены 9 временных файлов.'});try{
+  await h.markRunning();assert.equal(h.guard.getState().armedSessionId,null);
+  const t=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
+  assert.match(t,/Удалены 9 временных файлов/);assert.match(t,/1\.2\.3/);assert.match(t,/Прогресс не рассчитан/);assert.match(t,/Полная очередь:\*\* не подтверждена/);
+  assert.doesNotMatch(t,/Полная очередь \(0\)/);
+  await h.guard.onEvent({type:'session.text.ended',data:{sessionID:'ses_root',assistantMessageID:'msg_report',ordinal:0,text:t}});
+  await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});assert.ok(h.logs.some(x=>x.e==='report-published'));
+  await h.ended();h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
+  await assert.rejects(h.reportTool.execute({canonical_root:h.repo},{sessionID:'child'}));
+ }finally{await h.cleanup()}
+});
+test('guard enabled without planning files reports honestly and cannot auto-resume until valid work exists',async()=>{
+ const h=await harness({reportFixture:true,noScope:true,noCheckpoint:true});try{
+  await h.markRunning();const t=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
+  assert.match(t,/Контрольная точка отсутствует/);assert.match(t,/Прогресс не рассчитан/);assert.equal(h.guard.getState().armedSessionId,null);
+  await h.ended();h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
+ }finally{await h.cleanup()}
+});
+test('continuation-only mode still resumes, no report registration',async()=>{
+ const h=await harness({guardConfig:{reportEnabled:false},reportFixture:true});try{
+  assert.equal(h.reportTool,undefined);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
+  h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
+ }finally{await h.cleanup()}
 });

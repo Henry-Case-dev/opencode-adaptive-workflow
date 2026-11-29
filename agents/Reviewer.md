@@ -26,6 +26,12 @@ permissions:
   - action: "filesystem_*"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "code-quality"
+    effect: allow
+  - action: "skill"
+    resource: "architecture-design"
+    effect: allow
 ---
 
 # Independent Reviewer

@@ -1,5 +1,5 @@
 /**
- * OpenCode V2 continuation guard (v5.0.1). Opts in implicitly only through a real primary
+ * OpenCode V2 continuation guard (v5.0.2). Opts in implicitly only through a real primary
  * Orchestrator MODEL CONTEXT hook; NEVER parses user text or starts stale sessions.
  * Uses V2 session.execution.* lifecycle, not deprecated session.idle.
  */
@@ -13,7 +13,7 @@ import {createReporter,readReportState,publishedReport,containsReport} from './r
 import {createTelemetry} from './telemetry.mjs';
 
 const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Назначь следующую безопасную работу по всей очереди, даже если предыдущий релиз завершён или другая задача ждёт владельца. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем полный отчёт.';
-const defaults = Object.freeze({enabled:false,pollMs:20000,minIdleMs:60000,cooldownMs:90000,
+const defaults = Object.freeze({enabled:true,pollMs:20000,minIdleMs:60000,cooldownMs:90000,
   maxAttemptsWithoutProgress:2,maxIdleAgeHours:8,dryRun:false,sessionLeaseHours:36,agent:'Orchestrator',reportEnabled:true,livenessSilenceMinutes:30});
 const empty = () => ({version:4,armedSessionId:null,agent:null,armedUntil:0,
   lastStartedAt:0,lastSucceededAt:0,lastAttemptForEnd:0,lastAttemptAt:0,
@@ -98,7 +98,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     const job={epoch,promise:null};reportVerifyInFlight=job;
     job.promise=(async()=>{
       try{
-        const cfg=lastConfig??await config();if(!cfg.enabled||!cfg.reportEnabled||cfg.dryRun||!valid())return;
+        const cfg=lastConfig??await config();if(!cfg.reportEnabled||cfg.dryRun||!valid())return;
         const expected=reporter.expected(id,epoch);
         let published=null;
         // Authoritative final text events, grouped by message and ordinal.
@@ -139,7 +139,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       agent:String(v.agent||'Orchestrator'),dryRun:v.dryRun===true,reportEnabled:v.reportEnabled!==false,
       livenessSilenceMs:positiveInt(v.livenessSilenceMinutes,30,5,1440)*60000};
   }
-  async function save(){await ctx.storage.set(stateKey,s)}
+  async function save(){if(lastConfig?.enabled)await ctx.storage.set(stateKey,s)}
   async function clear(reason){
     if(!s.armedSessionId)return;
     const id=s.armedSessionId;s=empty();runningChildren.clear();nativeIdleFor=null;await save();
@@ -154,19 +154,24 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   async function modelContext(event){
     if(disposed)return;
     try{
-      const cfg=await config();if(!cfg.enabled)return;
+      const cfg=await config();lastConfig=cfg;if(!cfg.enabled&&!cfg.reportEnabled)return;
       // Only the coordinator's actual PRIMARY model call; child agents never arm.
       if(String(event.agent||'').toLowerCase()!==cfg.agent.toLowerCase())return;
       const id=event.sessionID;if(typeof id!=='string'||!id)return;
       const info=await bounded(ctx.session.get({sessionID:id}),12000,'context-get');
       if(!sessionMatches(info,id,repo,cfg.agent))return;
       if(reportRoot&&reportRoot!==id){reporter.reset();reportRoot=null;reportMissedRoot=null;advanceReportBoundary();lastPublishedMessage=null;}
-      const {decision,stamps,scope,workflow}=await eligibility();
-      reportCandidate=scope?.schema==='openworkflow-progress-scope-v1'&&workflow?id:null;
       reportModel=event.model??info.model??null;
+      // Read-only reporting does not require an armed execution or a full queue.
+      // A verified primary session is still mandatory; never report from a child.
+      reportCandidate=cfg.reportEnabled&&!cfg.dryRun?id:null;
+      if(reportCandidate===id&&(!s.suspended||s.pendingOwnerPrompt||!cfg.enabled)){
+        if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
+        injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);
+      }
+      if(!cfg.enabled)return;
+      const {decision,stamps}=await eligibility();
       if(!decision.ok){
-        // A closing workflow still needs its final report, but is not armed for execution.
-        if(reportCandidate===id&&cfg.reportEnabled&&!cfg.dryRun&&!s.suspended&&!s.pendingOwnerPrompt){if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();}injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);}
         if(s.armedSessionId===id)await clear(decision.reason);return;
       }
       const t=now();
@@ -581,9 +586,9 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   }
   async function init(){
     const cfg=await config();lastConfig=cfg;
-    if(!cfg.enabled){await logEvent('plugin-disabled');return ()=>{}}
+    if(!cfg.enabled&&!cfg.reportEnabled){await logEvent('plugin-disabled');return ()=>{}}
     // Persisted v3 trigger-word sessions are NEVER imported.
-    const old=await ctx.storage.get(stateKey);
+    const old=cfg.enabled?await ctx.storage.get(stateKey):null;
     if(old?.version===4){s={...empty(),...old};
       // Do not reactivate a possibly stale state on startup. Only a newly
       // observed native primary model call can renew its execution lease.
@@ -600,13 +605,13 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         input:{type:'object',properties:{canonical_root:{type:'string',description:'Verified absolute canonical planning root, not a release/worker checkout'}},required:['canonical_root'],additionalProperties:false},options:{codemode:true},
         execute:async(input,toolContext)=>{
           if(typeof input.canonical_root!=='string'||!path.isAbsolute(input.canonical_root)||normalizePath(path.resolve(input.canonical_root))!==normalizePath(repo))throw Error('Canonical planning root differs from this session location; use the explicit verified canonical plan for a degraded/manual report, do not certify this checkout.');
-          const cfg=await config();if(disposed||!cfg.enabled||!cfg.reportEnabled||cfg.dryRun)throw Error('Reporter unavailable');
-          if(toolContext.sessionID!==reportCandidate||toolContext.sessionID!==reportRoot||s.suspended)throw Error('Reporter is restricted to verified primary session');
+          const cfg=await config();if(disposed||!cfg.reportEnabled||cfg.dryRun)throw Error('Reporter unavailable (disabled or dry-run)');
+          if(toolContext.sessionID!==reportCandidate||toolContext.sessionID!==reportRoot||(cfg.enabled&&s.suspended))throw Error('Reporter is restricted to verified primary session');
           const text=await reporter.generate(toolContext.sessionID,toolContext.signal,reportEpoch);
           return {content:[{type:'text',text}]};
         }
-      }));}catch{await logEvent('report-tool-unavailable');}
-    }
+      }));}catch(e){await logEvent('report-tool-unavailable',{message:safeError(e)});}
+    }else if(cfg.reportEnabled){await logEvent('report-tool-unavailable',{message:'Host does not expose tool.transform'});}
     contextRegistration=await ctx.session.hook('context',modelContext);
     promptRegistration=await ctx.session.hook('prompt',promptAdmission);
     try{idleRegistration=await ctx.session.hook('experimental.idle',onNativeIdle)}
@@ -639,8 +644,8 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         });
       }
     })();
-    timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
-    await logEvent('plugin-loaded',{version:'5.0.1',sessionTracking:'model-context-and-execution-events'});
+    if(cfg.enabled)timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
+    await logEvent('plugin-loaded',{version:'5.0.2',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
     return async()=>{
       disposed=true;ready=false;
       if(timer!==null)clearIntervalFn(timer);

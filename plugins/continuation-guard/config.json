@@ -1,5 +1,5 @@
 {
-  "enabled": false,
+  "enabled": true,
   "agent": "Orchestrator",
   "pollMs": 20000,
   "minIdleMs": 60000,
@@ -7,5 +7,6 @@
   "maxAttemptsWithoutProgress": 2,
   "maxIdleAgeHours": 8,
   "sessionLeaseHours": 36,
-  "dryRun": false
+  "dryRun": false,
+  "reportEnabled": true
 }

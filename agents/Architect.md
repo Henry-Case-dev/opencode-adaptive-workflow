@@ -23,6 +23,9 @@ permissions:
   - action: "subagent"
     resource: "*"
     effect: deny
+  - action: "skill"
+    resource: "architecture-design"
+    effect: allow
 ---
 
 # Architect

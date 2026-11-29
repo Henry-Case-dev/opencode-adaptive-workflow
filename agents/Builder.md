@@ -23,6 +23,9 @@ permissions:
   - action: "subagent"
     resource: "*"
     effect: allow
+  - action: "skill"
+    resource: "code-quality"
+    effect: allow
 ---
 
 # Builder
