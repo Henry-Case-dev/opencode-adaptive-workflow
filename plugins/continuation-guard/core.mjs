@@ -79,6 +79,37 @@ export function taskIndex(scope){
   for(const id of duplicates)ids.delete(id);
   return ids;
 }
+/** Read-only task projection used by Reporter and the execution queue. No Python,
+ * Git, maps or historical proof audit needed to count registered obligations. */
+export function queueProgress(scope){
+  if(scope?.schema!=='openworkflow-progress-scope-v1'||!Array.isArray(scope.tasks))return {measurable:false};
+  const ids=taskIndex(scope),conflicts=new Set(),positions=new Set();
+  let malformed=0,issues=false;
+  for(const r of scope.tasks){if(!r||!nonempty(r.id))malformed++;else if(!ids.has(r.id))conflicts.add(r.id);}
+  issues=!!(malformed||conflicts.size||!Array.isArray(Object.hasOwn(scope,'owner_inputs')?scope.owner_inputs:[]));
+  const historical=[],recorded=[],external=[],reconcile=[],unmapped=[];
+  let total=malformed+conflicts.size,hasMaps=false;
+  for(const row of ids.values()){
+    const st=statusOf(row);if(excluded.has(st))continue;
+    total++;
+    if(Array.isArray(row.maps)&&row.maps.length)hasMaps=true;else unmapped.push(row.id);
+    if(closed(row)){
+      if(LEGACY_CLOSED.has(st))historical.push(row.id);
+      else {recorded.push(row.id);if(row.delivery.deferred_req_ids?.length)external.push(row.id);}
+      continue;
+    }
+    if(st==='DONE'||!ACTIONABLE.has(st)&&!PASSIVE.has(st)){reconcile.push(row.id);issues=true;}
+    if(st==='WAITING_EXTERNAL'&&row.execution_state==='delivered_awaiting_evidence')reconcile.push(row.id);
+    const pos=posOf(row.queue_position);if(pos!==Number.MAX_SAFE_INTEGER){if(positions.has(pos))issues=true;positions.add(pos);}
+    if(priorityOf(row.priority)===null||!Array.isArray(row.blocked_by)||!row.blocked_by.every(nonempty))issues=true;
+  }
+  const pending=(Array.isArray(scope.owner_inputs)?scope.owner_inputs:[]).some(x=>x?.reconciled===false);
+  const done=historical.length+recorded.length;
+  return {projection:'v4',measurable:total>0,requirements_measurable:false,tasks:{done,total},
+    engineering_delivery:{done,total,certified_task_ids:recorded,legacy_closed_task_ids:historical,external_evidence_task_ids:external,reconcile_task_ids:reconcile,optional_observation_task_ids:[],recorded_count:recorded.length,historical_count:historical.length},
+    queue_registration_complete:!issues,hasMaps,unmapped_tasks:hasMaps?unmapped:[],map_diagnostics:[],
+    ...(issues||pending?{reason:'Есть неподтверждённые записи или новые поручения; показан зарегистрированный объём.'}:{})};
+}
 function intakeTargets(scope){
   const inputs=Array.isArray(scope?.owner_inputs)?scope.owner_inputs:[];
   return new Set(inputs.filter(x=>x?.reconciled===false&&Array.isArray(x.target_task_ids)).flatMap(x=>x.target_task_ids));
@@ -115,7 +146,14 @@ export function evaluateWork(scope, workflowText) {
   if(header.inconsistent&&!rescueHandoff)return {ok:false,reason:'checkpoint-ambiguous-no-certified-ready-work'};
   if(header.status==='done'&&!rescueHandoff)return {ok:false,reason:'workflow-not-active'};
   if(header.nextExecution==='none'&&!rescueHandoff)return {ok:false,reason:'no-runnable-transition'};
-  const count=[...ids.values()].filter(r=>ACTIONABLE.has(statusOf(r))||statusOf(r)==='DONE'&&!closed(r)).length;
+  const count=[...ids.values()].filter(r=>{
+    const st=statusOf(r);
+    // A ready-labelled row with an explicit unsatisfied dependency is not
+    // executable. Recover assigned/in-progress work separately; do not loop
+    // merely because another task is waiting for its prerequisite.
+    if(NEW_READY.has(st)&&Array.isArray(r.blocked_by)&&r.blocked_by.some(id=>!nonempty(id)||!closed(ids.get(id))))return false;
+    return ACTIONABLE.has(st)||st==='DONE'&&!closed(r);
+  }).length;
   if(!count&&!pending)return {ok:false,reason:'no-actionable-work'};
   return {ok:true,reason:rescueHandoff?'queue-handoff-needed':'actionable-work',count,
     mode:rescueHandoff?'runnable':header.nextExecution,

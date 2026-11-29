@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {closed,deliveryRecorded,taskIndex} from './core.mjs';
+import {closed,deliveryRecorded,taskIndex,queueProgress} from './core.mjs';
 const exec=promisify(execFile);
 const digest=s=>crypto.createHash('sha256').update(s).digest('hex');
 const unknown='[????????????????????] неизвестно';
@@ -106,7 +106,7 @@ export async function readReportState(repo,{withStamps=true}={}){
   // even when a small project has no registered queue; never invent an empty queue.
   const [scopeResult,workflowResult]=await Promise.allSettled([read(path.join(repo,'plans','progress_scope.json')),read(path.join(repo,'plans','workflow_state.md'))]);
   const scopeRaw=scopeResult.status==='fulfilled'?scopeResult.value:'';
-  const workflow=workflowResult.status==='fulfilled'?workflowResult.value:'';
+  const workflow=workflowResult.status==='fulfilled'?workflowResult.value.replace(/^\uFEFF/,''):'';
   let scope=null;try{scope=JSON.parse(scopeRaw.replace(/^\uFEFF/,''));}catch{}
   const scopeAvailable=scope?.schema==='openworkflow-progress-scope-v1'&&Array.isArray(scope.tasks);
   if(!scopeAvailable)scope={tasks:[]};
@@ -128,7 +128,7 @@ export async function readReportState(repo,{withStamps=true}={}){
   })):[];
   // Source headings are needed only for the actual report, not background prose.
   let source='';if(withStamps){try{source=await read(path.join(repo,'plans','current_task.md'));}catch{}}
-  return {scope,workflow,scopeAvailable,workflowAvailable,sourcePrefixes:sourcePrefixes(scope,source),revision:digest(scopeRaw+'\0'+workflow+'\0'+JSON.stringify(stamps)+'\0'+digest(source))};
+  return {scope,workflow,scopeAvailable,workflowAvailable,sourcePrefixes:sourcePrefixes(scope,source),progressRevision:digest(scopeRaw+'\0'+JSON.stringify(stamps)),revision:digest(scopeRaw+'\0'+workflow+'\0'+JSON.stringify(stamps)+'\0'+digest(source))};
 }
 export function taskRows(scope){
   return [...taskIndex(scope).values()].filter(r=>!closed(r)&&!['CANCELLED','USER_EXCLUDED','N/A_WITH_REASON'].includes(statusOf(r))).sort((a,b)=>(Number.isSafeInteger(a.queue_position)&&a.queue_position>0?a.queue_position:Infinity)-(Number.isSafeInteger(b.queue_position)&&b.queue_position>0?b.queue_position:Infinity));
@@ -170,7 +170,7 @@ export function reportFacts(state,progress,previous=null){
   const validIds=new Set(validRows.map(r=>r.id));
   const conflictingIds=[...new Set(state.scope.tasks.filter(r=>r&&typeof r.id==='string'&&r.id.trim()&&!validIds.has(r.id)).map(r=>r.id))];
   const malformedCount=state.scope.tasks.filter(r=>!r||typeof r.id!=='string'||!r.id.trim()).length;
-  return {unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
+  return {unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,hasMaps:progress?.hasMaps??(!!progress?.requirements_measurable||!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length),mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
 }
 const one=(facts,k)=>facts.fields[k]?.length===1?facts.fields[k][0]:undefined;
 // Only an explicit version at the start of a current production claim. Never
@@ -189,8 +189,8 @@ const ownerText=(facts,k)=>{
   if(k==='release'){
     // Only a clearly separated, authored summary following the explicit version.
     const version=productionVersion(facts);
-    if(!version)return null;
-    const at=raw.indexOf(version),tail=raw.slice(at+version.length);
+    if(!version&&!/^(?:not applicable|n\/a|не требуется)\s+[—–-]/i.test(raw))return null;
+    const tail=version?raw.slice(raw.indexOf(version)+version.length):raw.replace(/^(?:not applicable|n\/a|не требуется)/i,'');
     const m=tail.match(/^\s+[—–]\s+(.+)$/);
     if(!m)return null;
     raw=m[1];
@@ -221,10 +221,11 @@ export function renderReport(facts,prose={},now=Date.now(),revision=''){
   // Validate at the render boundary too: no caller/cache path can bypass it.
   const value=k=>sectionText(k,prose[k])??fb[k];
   const version=productionVersion(facts);
-  const versionText=version?`По последней контрольной точке на сервере версия ${version}.`:'Текущая версия сервера не подтверждена.';
+  const localDelivery=/^(?:not applicable|n\/a|не требуется)(?:$|\s+[—–-])/i.test(one(facts,'production')??'');
+  const versionText=localDelivery?'Развёртывание на сервере не требуется.':version?`По последней контрольной точке на сервере версия ${version}.`:'Текущая версия сервера не подтверждена.';
   const lines=[`**${clock(now)} — состояние проекта**`,'',`- Поручения: ${facts.progress.tasks}`,`- Этапы: ${facts.progress.slices}`,`- Требования: ${facts.progress.requirements}`];
   if(facts.unavailable){lines.splice(2,3,'Прогресс не рассчитан: канонический реестр отсутствует или недоступен.');}
-  else if(facts.lean){lines[2]=`- Закрыто по зарегистрированной очереди: ${facts.progress.tasks}`;lines[3]=`- Этапы по имеющимся картам: ${facts.progress.slices}`;lines[4]=`- Требования по имеющимся картам: ${facts.progress.requirements}`;if(facts.deliveryKnown)lines.push('',`Записи доставки нового формата: ${facts.newRecorded??0}; исторически закрыто: ${facts.legacyClosed??0} (это не новая проверка сервера).`);if(facts.mapPartial)lines.push('Карты охватывают не все поручения; их показатели справочные.');}
+  else if(facts.lean){lines[2]=`- Закрыто по зарегистрированной очереди: ${facts.progress.tasks}`;lines[3]=`- Этапы по имеющимся картам: ${facts.progress.slices}`;lines[4]=`- Требования по имеющимся картам: ${facts.progress.requirements}`;if(!facts.hasMaps)lines.splice(3,2);if(facts.deliveryKnown&&facts.legacyClosed>0)lines.push('',`Записи доставки нового формата: ${facts.newRecorded??0}; исторически закрыто: ${facts.legacyClosed??0} (это не новая проверка сервера).`);if(facts.mapPartial)lines.push('Карты охватывают не все поручения; их показатели справочные.');}
   else if(facts.deliveryKnown){lines.splice(2,0,`- Инженерно завершено (по сохранённым доказательствам): ${facts.progress.delivery}`);lines[3]=`- Поручения полностью подтверждены по реестру: ${facts.progress.tasks}`;}
   if(facts.checkpointUnavailable)lines.push('','Контрольная точка отсутствует или недоступна; сведения о текущей работе и выпуске ограничены.');
   if(facts.progress.partial&&!facts.unavailable)lines.push('','Прогресс только по проверенному зарегистрированному объёму и учтённым картам; новые требования и/или порядок очереди ещё не подтверждены. Это не общий процент проекта.');
@@ -235,7 +236,7 @@ export function renderReport(facts,prose={},now=Date.now(),revision=''){
     for(const result of facts.recentResults??[])lines.push(`- ${result}`);
     if(facts.recentIncomplete)lines.push('- Часть записей не удалось отобразить в кратком формате; детали сохранены в контрольной точке.');
   }
-  lines.push('', '**На сервере**','',versionText+' '+value('production'), '', '**Выполнено**','',value('completed'), '', '**Сейчас в работе**','',value('active'));
+  lines.push('', localDelivery?'**Доставка**':'**На сервере**','',versionText+' '+value('production'), '', '**Выполнено**','',value('completed'), '', '**Сейчас в работе**','',value('active'));
   if(fb.running)lines.push('',`Запущено агентов: ${fb.running}. Их завершение пока не подтверждено.`);
   const diagnoses=[['terminal-unreconciled','есть событие завершения хода или задания, но окончание работы и доставка результата ещё не согласованы'],['silence-unverified','долго не присылали наблюдаемых событий; зависание не доказано'],['permission-wait','ожидают разрешения'],['permission-unknown','состояние разрешений не подтверждено'],['observed','обнаружены, но состояние исполнения пока неизвестно']];
   const notices=diagnoses.map(([state,description])=>({count:(facts.observed??[]).filter(a=>a.state===state).length,description})).filter(x=>x.count);
@@ -304,19 +305,25 @@ export function publishedReport(messages,expected,previousMessageId=null){
   const text=Array.isArray(last?.content)?last.content.filter(p=>p?.type==='text').map(p=>p.text).join('\n'):last?.content?.text;
   return typeof last?.id==='string'&&last.id!==previousMessageId&&containsReport(text,expected)?last.id:null;
 }
-async function progressSnapshot(repo,pluginDir,signal){
+async function progressSnapshot(repo,pluginDir,signal,state){
+  const base=queueProgress(state.scope);
+  // Small and large unmapped queues take the same inexpensive native path.
+  // Python is only an optional source of detailed mapped metrics.
+  if(!base.hasMaps)return base;
   const script=path.resolve(pluginDir,'..','..','tools','workflow_progress.py');
   const candidates=process.env.OPENCODE_PYTHON?[[process.env.OPENCODE_PYTHON]]:process.platform==='win32'?[['py','-3'],['python'],['python3']]:[['python3'],['python']];
   for(const [bin,...args] of candidates){
     try{
-      const out=await exec(bin,[...args,script,'--scope-file',path.join(repo,'plans','progress_scope.json'),'--json'],{cwd:repo,signal,env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},maxBuffer:32*1024*1024});
-      return JSON.parse(out.stdout);
-    }catch(e){if(signal?.aborted)throw e;if(e.code===3&&e.stdout){try{return JSON.parse(e.stdout)}catch{}}if(e.code!=='ENOENT')break;}
+      const out=await exec(bin,[...args,script,'--scope-file',path.join(repo,'plans','progress_scope.json'),'--json'],{cwd:repo,signal,env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},maxBuffer:32*1024*1024,timeout:10000});
+      const detailed=JSON.parse(out.stdout);
+      if(detailed?.projection==='v4'&&detailed.measurable===base.measurable&&detailed.tasks?.done===base.tasks?.done&&detailed.tasks?.total===base.tasks?.total)return {...detailed,hasMaps:true};
+      return {...base,map_diagnostics:['Расширенная статистика карт не согласована с текущей очередью.']};
+    }catch(e){if(signal?.aborted)throw e;if(e.code!=='ENOENT')break;}
   }
-  return {measurable:false,reason:'Существующий счётчик прогресса не вернул проверяемый результат.'};
+  return {...base,map_diagnostics:['Расширенная статистика карт недоступна; основной прогресс рассчитан по реестру.']};
 }
 export function createReporter(ctx,{repo,pluginDir,now=Date.now,log=async()=>{},getRoot,getModel,getBoundary,getObserved=()=>[],progressFn=progressSnapshot}={}){
-  let cache=null,inflight=null,reading=null,reporting=null,lastCompleted=null,generation=0,preparedKey=null;
+  let cache=null,inflight=null,reading=null,reporting=null,lastCompleted=null,generation=0,preparedKey=null,detailCache=null;
   const sections=new Map();
   const failedSections=new Map(),failedTitles=new Map();
   const titles=new Map();
@@ -395,7 +402,16 @@ export function createReporter(ctx,{repo,pluginDir,now=Date.now,log=async()=>{},
         state=await stateWithObserved();
         if(!stillCurrent())throw Error('report session changed');
         start(root,state,boundary);
-        const compute=async()=>{if(!state.scopeAvailable)return {measurable:false};try{return await progressFn(repo,pluginDir,signal);}catch(e){if(signal?.aborted)throw e;return {measurable:false,reason:'Счётчик прогресса недоступен.'};}};
+        const compute=async()=>{
+          if(!state.scopeAvailable)return {measurable:false};
+          const revision=state.progressRevision;
+          if(progressFn===progressSnapshot&&detailCache?.revision===revision)return detailCache.progress;
+          try{
+            const result=await progressFn(repo,pluginDir,signal,state);
+            if(progressFn===progressSnapshot&&stillCurrent()&&result.hasMaps&&result.requirements_measurable&&!result.map_diagnostics?.length&&!result.stale_sources?.length)detailCache={revision,progress:result};
+            return result;
+          }catch(e){if(signal?.aborted)throw e;return {...queueProgress(state.scope),map_diagnostics:['Расширенная статистика недоступна.']};}
+        };
         progress=await compute();
         let latest=await stateWithObserved();
         if(state.revision!==latest.revision){state=latest;progress=await compute();latest=await stateWithObserved();}
@@ -441,6 +457,6 @@ export function createReporter(ctx,{repo,pluginDir,now=Date.now,log=async()=>{},
     },
     expected(root,boundary){return cache?.root===root&&cache.boundary===boundary?cache.text:null;},
     markPublished(root,boundary){if(cache?.root===root&&cache.boundary===boundary&&!cache.published){cache.published=true;lastCompleted=cache.completed;return true;}return false;},
-    reset(){generation++;inflight?.controller.abort();cache=null;inflight=null;reading=null;reporting=null;lastCompleted=null;sections.clear();failedSections.clear();failedTitles.clear();preparedKey=null;titles.clear();},
+    reset(){generation++;inflight?.controller.abort();cache=null;inflight=null;reading=null;reporting=null;lastCompleted=null;sections.clear();failedSections.clear();failedTitles.clear();preparedKey=null;detailCache=null;titles.clear();},
   };
 }

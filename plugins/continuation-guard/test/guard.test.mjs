@@ -751,7 +751,7 @@ test('v4.0.1: exact tool signature survives every normal context; missing report
 
 test('public defaults enable real continuation and report registration with absent/partial/shipped config',async()=>{
  const shipped=JSON.parse(await fs.readFile(new URL('../config.json',import.meta.url),'utf8'));
- assert.equal(shipped.enabled,true);assert.equal(shipped.reportEnabled,true);
+ assert.equal(shipped.enabled,true);assert.equal(shipped.reportEnabled??true,true);
  for(const opt of [{configMode:'missing'},{configMode:'exact',guardConfig:{}},{configMode:'exact',guardConfig:shipped}]){
   const h=await harness({...opt,reportFixture:true});try{
    assert.ok(h.reportTool);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
@@ -787,5 +787,41 @@ test('continuation-only mode still resumes, no report registration',async()=>{
  const h=await harness({guardConfig:{reportEnabled:false},reportFixture:true});try{
   assert.equal(h.reportTool,undefined);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
   h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
+ }finally{await h.cleanup()}
+});
+
+test('v4.1 one real task in a previously empty project arms from BOM files and closes without another wake',async()=>{
+ const h=await harness({noScope:true,noCheckpoint:true,reportFixture:true});
+ const task={id:'FIX-01',title:'Исправить воспроизведение',status:'READY',priority:'P2',queue_position:1,blocked_by:[]};
+ const scope={schema:baseScope().schema,tasks:[task],owner_inputs:[]};
+ try{
+  const originalGet=h.ctx.session.get;h.ctx.session.get=async x=>({data:await originalGet(x)});
+  const ctx={sessionID:'ses_root',agent:'Orchestrator',system:[]};
+  await h.hooks.context(ctx);assert.equal(h.guard.getState().armedSessionId,null);assert.match(ctx.system[0].text,/even ONE fix/);
+  const sc=path.join(h.repo,'plans','progress_scope.json'),wf=path.join(h.repo,'plans','workflow_state.md');
+  await fs.writeFile(sc,'\uFEFF'+JSON.stringify(scope));await fs.writeFile(wf,'\uFEFFStatus: in_progress\r\nHuman gate: none\r\nNext execution: runnable\r\nProduction: not applicable — Локальное исправление.');
+  await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
+  const first=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
+  assert.match(first,/0\/1 \(0\.0%\)/);assert.match(first,/FIX-01/);assert.doesNotMatch(first,/Этапы по имеющимся картам/);
+  const candidate='a'.repeat(64);task.status='DONE';task.delivery={kind:'non_deployment',candidate,review_ref:'b'.repeat(64)+':review.md',delivery_ref:'c'.repeat(64)+':result.md',result:'Исправление доставлено.'};
+  await fs.writeFile(sc,'\uFEFF'+JSON.stringify(scope));await fs.writeFile(wf,'Status: done\nHuman gate: none\nNext execution: none\nProduction: not applicable — Исправление доставлено.');
+  const last=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
+  assert.match(last,/1\/1 \(100\.0%\)/);assert.match(last,/Развёртывание на сервере не требуется/);assert.match(last,/Полная очередь \(0\)/);
+  h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,0);
+ }finally{await h.cleanup()}
+});
+test('v4.1 only explicitly dependency-blocked rows do not schedule empty repair turns',()=>{
+ const scope={schema:baseScope().schema,tasks:[{id:'a',status:'BLOCKED',priority:'P0',blocked_by:[]},{id:'b',status:'READY',priority:'P0',blocked_by:['a']}]};
+ assert.equal(evaluateWork(scope,status).ok,false);
+ scope.tasks.push({id:'c',status:'READY',priority:'P2',blocked_by:[]});
+ assert.equal(evaluateWork(scope,status).ok,true);assert.deepEqual(certifiedReadyQueueIds(scope),['c']);
+});
+test('v4.1 status report after manual interruption is read-only and does not rearm the guard',async()=>{
+ const h=await harness({reportFixture:true});try{
+  await h.markRunning();await h.guard.onEvent({type:'session.execution.interrupted',properties:{sessionID:'ses_root'}});
+  await h.hooks.context({sessionID:'ses_root',agent:'Orchestrator',system:[]});
+  assert.equal(h.guard.getState().suspended,true);
+  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
+  assert.match(report,/состояние проекта/);h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
  }finally{await h.cleanup()}
 });

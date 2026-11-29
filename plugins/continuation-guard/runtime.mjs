@@ -1,5 +1,5 @@
 /**
- * OpenCode V2 continuation guard (v5.0.2). Opts in implicitly only through a real primary
+ * OpenCode V2 continuation guard (v5.1.0). Opts in implicitly only through a real primary
  * Orchestrator MODEL CONTEXT hook; NEVER parses user text or starts stale sessions.
  * Uses V2 session.execution.* lifecycle, not deprecated session.idle.
  */
@@ -9,7 +9,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { normalizePath, evaluateWork, sessionMatches, eventSessionId, eventReason,
   safePermissionCount, fingerprint, assessAttempt, positiveInt, certifiedReadyQueueIds } from './core.mjs';
-import {createReporter,readReportState,publishedReport,containsReport} from './report.mjs';
+import {createReporter,publishedReport,containsReport} from './report.mjs';
 import {createTelemetry} from './telemetry.mjs';
 
 const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Назначь следующую безопасную работу по всей очереди, даже если предыдущий релиз завершён или другая задача ждёт владельца. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем полный отчёт.';
@@ -21,8 +21,8 @@ const empty = () => ({version:4,armedSessionId:null,agent:null,armedUntil:0,
   attempts:0,signature:null,suspended:false,pendingOwnerPrompt:false,livenessNotices:{}});
 
 function safeError(e){return String(e?.message ?? e).slice(0,300)}
-async function readJson(file){try{return JSON.parse(await fs.readFile(file,'utf8'))}catch{return null}}
-async function readText(file){try{return await fs.readFile(file,'utf8')}catch{return ''}}
+async function readJson(file){try{return JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''))}catch{return null}}
+async function readText(file){try{return (await fs.readFile(file,'utf8')).replace(/^\uFEFF/,'')}catch{return ''}}
 async function mtime(file){try{return (await fs.stat(file)).mtimeMs}catch{return 0}}
 function bounded(promise,ms,label,controller){
   let timer;
@@ -84,17 +84,17 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(!Array.isArray(event.system)||!reportRegistration)return;
     const pending=reportMissedRoot===event.sessionID?' Previous boundary lacked a confirmed publication; on this normal turn prepare and publish the current report before waiting, not the old report.':'';
     const prepared=reporter.expected(event.sessionID,reportEpoch)?' A report is already prepared for this execution. Publish that complete result if no work has changed.':'';
-    const text=reportInstruction+pending+prepared;
+    const text=reportInstruction+pending+prepared+' For actual engineering (even ONE fix), record a minimal real task in plans/progress_scope.json and active plans/workflow_state.md before the first Builder dispatch or product edit. Reuse existing files; no maps or Git initialization just for this. Pure advice/read-only questions do not create or activate a workflow. Never classify scope by project size.';
     const index=event.system.findIndex(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'));
     if(index>=0)event.system[index]={type:'text',text};else event.system.push({type:'text',text});
   }
   async function verifyReportBoundary(id,{allowRepair=false}={}){
-    if(!reportRegistration||reportRoot!==id||disposed||s.suspended||s.pendingOwnerPrompt)return;
+    if(!reportRegistration||reportRoot!==id||disposed)return;
     const epoch=reportEpoch;
     if(reportBoundary===epoch)return;
     while(reportVerifyInFlight?.epoch===epoch){await reportVerifyInFlight.promise;if(reportBoundary===epoch||!allowRepair)return;}
     if(reportRoot!==id||reportEpoch!==epoch)return;
-    const valid=()=>!disposed&&reportRoot===id&&reportEpoch===epoch&&!s.suspended&&!s.pendingOwnerPrompt;
+    const valid=()=>!disposed&&reportRoot===id&&reportEpoch===epoch;
     const job={epoch,promise:null};reportVerifyInFlight=job;
     job.promise=(async()=>{
       try{
@@ -158,14 +158,15 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       // Only the coordinator's actual PRIMARY model call; child agents never arm.
       if(String(event.agent||'').toLowerCase()!==cfg.agent.toLowerCase())return;
       const id=event.sessionID;if(typeof id!=='string'||!id)return;
-      const info=await bounded(ctx.session.get({sessionID:id}),12000,'context-get');
+      const raw=await bounded(ctx.session.get({sessionID:id}),12000,'context-get');
+      const info=raw?.data??raw;
       if(!sessionMatches(info,id,repo,cfg.agent))return;
       if(reportRoot&&reportRoot!==id){reporter.reset();reportRoot=null;reportMissedRoot=null;advanceReportBoundary();lastPublishedMessage=null;}
       reportModel=event.model??info.model??null;
       // Read-only reporting does not require an armed execution or a full queue.
       // A verified primary session is still mandatory; never report from a child.
       reportCandidate=cfg.reportEnabled&&!cfg.dryRun?id:null;
-      if(reportCandidate===id&&(!s.suspended||s.pendingOwnerPrompt||!cfg.enabled)){
+      if(reportCandidate===id){
         if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
         injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);
       }
@@ -194,7 +195,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       const fresh=s.armedSessionId!==id;
       if(fresh){s=empty();runningChildren.clear();nativeIdleFor=null;}
       if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
-      if(cfg.reportEnabled&&!cfg.dryRun){injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);}
+      if(cfg.reportEnabled&&!cfg.dryRun&&!event.system?.some?.(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'))){injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);}
       // Retain terminal observations for this root: paginated inventory may
       // include old sessions forever. Removing them would turn every old
       // successful wait into a new completion notice.
@@ -332,7 +333,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   // Unknown job identifiers must not silently become 'no children'.
   async function onNativeIdle(event){
     if(disposed)return;
-    if(event?.sessionID!==s.armedSessionId){if(event?.sessionID===reportRoot)await verifyReportBoundary(reportRoot);return;}
+    if(event?.sessionID!==s.armedSessionId){if(event?.sessionID===reportRoot)await verifyReportBoundary(reportRoot,{allowRepair:true});return;}
     if(!Array.isArray(event.background))return;
     nativeIdleFor={root:event.sessionID,started:s.lastStartedAt};
     let complete=true;
@@ -459,7 +460,8 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       const ac=new AbortController();try{await bounded(ctx.session.wait({sessionID:id},{signal:ac.signal}),3500,'liveness-root-wait',ac);}catch{return;}
     }
     if(!valid())return;
-    const info=await bounded(ctx.session.get({sessionID:id}),10000,'liveness-root-get');
+    const raw=await bounded(ctx.session.get({sessionID:id}),10000,'liveness-root-get');
+    const info=raw?.data??raw;
     if(!sessionMatches(info,id,repo,cfg.agent)||!valid())return;
     const permissions=await bounded(ctx.permission.list({sessionID:id}),10000,'liveness-root-permissions');
     if(safePermissionCount(permissions)!==0||!valid())return;
@@ -519,7 +521,8 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       }
       const id=s.armedSessionId;
       const ended=s.lastSucceededAt;
-      const info=await bounded(ctx.session.get({sessionID:id}),10000,'get');
+      const raw=await bounded(ctx.session.get({sessionID:id}),10000,'get');
+      const info=raw?.data??raw;
       if(!sessionMatches(info,id,repo,cfg.agent)){await clear('session-mismatch');return}
       // Barrier: if still working, timeout and defer. Never assume time.updated means idle.
       const ac=new AbortController();
@@ -606,7 +609,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         execute:async(input,toolContext)=>{
           if(typeof input.canonical_root!=='string'||!path.isAbsolute(input.canonical_root)||normalizePath(path.resolve(input.canonical_root))!==normalizePath(repo))throw Error('Canonical planning root differs from this session location; use the explicit verified canonical plan for a degraded/manual report, do not certify this checkout.');
           const cfg=await config();if(disposed||!cfg.reportEnabled||cfg.dryRun)throw Error('Reporter unavailable (disabled or dry-run)');
-          if(toolContext.sessionID!==reportCandidate||toolContext.sessionID!==reportRoot||(cfg.enabled&&s.suspended))throw Error('Reporter is restricted to verified primary session');
+          if(toolContext.sessionID!==reportCandidate||toolContext.sessionID!==reportRoot)throw Error('Reporter is restricted to verified primary session');
           const text=await reporter.generate(toolContext.sessionID,toolContext.signal,reportEpoch);
           return {content:[{type:'text',text}]};
         }
@@ -645,7 +648,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       }
     })();
     if(cfg.enabled)timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
-    await logEvent('plugin-loaded',{version:'5.0.2',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
+    await logEvent('plugin-loaded',{version:'5.1.0',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
     return async()=>{
       disposed=true;ready=false;
       if(timer!==null)clearIntervalFn(timer);

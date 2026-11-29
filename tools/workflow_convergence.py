@@ -18,7 +18,7 @@ from typing import Any
 # comment, retry, docs commit, or revision of the same result.
 APPROVED = {"Approved"}
 REJECTED = {"Needs Fixes"}
-CLOSED = {"VERIFIED", "CANCELLED"}
+from workflow_progress import task_closed, EXCLUDED, task_status
 
 
 def _key(*parts: Any) -> str:
@@ -120,7 +120,7 @@ def _material_diff(repo: Path, old: str, new: str) -> bool | None:
 def assess_task(task: dict, repo: Path | None = None) -> dict:
     """Pure decision; never infer code changed or reviewer honesty from timestamps."""
     tid = str(task.get("id", ""))
-    if task.get("status") in CLOSED:
+    if task_closed(task) or task_status(task) in EXCLUDED:
         return {"task_id": tid, "state": "CLOSED", "triggers": [], "issues": []}
     c = task.get("convergence")
     if c is None:

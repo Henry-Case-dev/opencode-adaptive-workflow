@@ -197,3 +197,30 @@ test('partial planning: scope alone preserves actual queue; missing scope preser
   await fs.writeFile(sc,JSON.stringify(scope));const c=await r.generate('root',undefined,3);assert.match(c,/Полная очередь \(3\)/);assert.equal(calls,2);r.reset();
  }finally{await fs.rm(repo,{recursive:true,force:true})}
 });
+
+test('v4.1 native one-task and 1000-task progress uses exactly the recorded closure predicate',async()=>{
+ const {queueProgress}=await import('../core.mjs');
+ const row=(i)=>({id:`TASK-${i}`,title:'Реальная задача',status:i%2?'READY':'VERIFIED',priority:'P2',queue_position:i+1,blocked_by:[]});
+ for(const n of [1,50,1000]){
+  const s={schema:scope.schema,tasks:Array.from({length:n},(_,i)=>row(i)),owner_inputs:[]};
+  const snapshot=queueProgress(s);assert.deepEqual(snapshot.tasks,{done:Math.ceil(n/2),total:n});assert.equal(snapshot.hasMaps,false);
+  const f=reportFacts({scope:s,workflow:'Human gate: none'},snapshot);assert.equal(f.tasks.length,Math.floor(n/2));
+ }
+ const s={schema:scope.schema,tasks:[{...row(0),status:'DONE'},row(1),row(1),null,{...row(3),status:'CANCELLED'}],owner_inputs:[]};
+ const p=queueProgress(s);assert.deepEqual(p.tasks,{done:0,total:3});assert.equal(p.queue_registration_complete,false);
+ assert.deepEqual(p.engineering_delivery.reconcile_task_ids,['TASK-0']);
+});
+test('v4.1 native main progress survives missing Python, with and without old maps',async()=>{
+ const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-native-'));const plan=path.join(repo,'plans');await fs.mkdir(plan);
+ const previous=process.env.OPENCODE_PYTHON;process.env.OPENCODE_PYTHON=path.join(repo,'python-does-not-exist');
+ try{
+  const row={id:'FIX-01',title:'Исправить ошибку',status:'READY',priority:'P2',queue_position:1,blocked_by:[]};
+  const sc=path.join(plan,'progress_scope.json');await fs.writeFile(sc,JSON.stringify({schema:scope.schema,tasks:[row],owner_inputs:[]}));
+  await fs.writeFile(path.join(plan,'workflow_state.md'),'Status: in_progress\nHuman gate: none\nNext execution: runnable\nProduction: not applicable — Работа локальная.');
+  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root'});
+  const a=await r.generate('root',undefined,1);assert.match(a,/0\/1 \(0\.0%\)/);assert.doesNotMatch(a,/Этапы по имеющимся картам/);
+  row.maps=['plans/old-map.json'];await fs.writeFile(sc,JSON.stringify({schema:scope.schema,tasks:[row],owner_inputs:[]}));
+  const b=await r.generate('root',undefined,2);assert.match(b,/0\/1 \(0\.0%\)/);assert.match(b,/Этапы по имеющимся картам/);assert.match(b,/неизвестно/);
+  r.reset();
+ }finally{if(previous===undefined)delete process.env.OPENCODE_PYTHON;else process.env.OPENCODE_PYTHON=previous;await fs.rm(repo,{recursive:true,force:true});}
+});

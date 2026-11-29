@@ -159,5 +159,14 @@ class GitConvergence(unittest.TestCase):
         x['status']='VERIFIED'
         self.assertEqual(self.state(x)['state'],'CLOSED')
 
+class UniversalClosure(unittest.TestCase):
+    def test_recorded_done_does_not_trigger_arbiter_on_non_git_artifact(self):
+        x=task([],manual_escalation={'reason':'old material disagreement','evidence_ref':'review.md'})
+        x['status']='DONE'
+        x['delivery']={'kind':'non_deployment','candidate':'a'*64,'review_ref':'b'*64+':review.md','delivery_ref':'c'*64+':result.md','result':'Delivered file'}
+        self.assertEqual(assess_task(x)['state'],'CLOSED')
+        del x['delivery']['review_ref']
+        self.assertEqual(assess_task(x)['state'],'CALL_ARBITER')
 
-if __name__ == '__main__': unittest.main()
+
+if __name__ == "__main__": unittest.main()
