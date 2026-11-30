@@ -224,3 +224,11 @@ test('v4.1 native main progress survives missing Python, with and without old ma
   r.reset();
  }finally{if(previous===undefined)delete process.env.OPENCODE_PYTHON;else process.env.OPENCODE_PYTHON=previous;await fs.rm(repo,{recursive:true,force:true});}
 });
+
+test('v4.2 report distinguishes observed running agents and registry readiness without assuming parallel safety',()=>{
+ const s={schema:scope.schema,tasks:[{id:'working',status:'BUILDING'},{id:'free',status:'READY',priority:'P0',blocked_by:[]},{id:'ship',status:'READY_TO_SHIP',priority:'P1',blocked_by:[]},{id:'dependent',status:'READY',priority:'P0',blocked_by:['working']}]};
+ const f=reportFacts({scope:s,workflow:'Human gate: none',observed:[{id:'child',state:'running'}]},progress);
+ const t=renderReport(f);assert.match(t,/Запущено агентов: 1/);assert.match(t,/Готовы к следующему шагу по реестру: 2/);assert.match(t,/Возможность одновременной работы зависит/);
+ assert.equal(f.readyCandidates,2);
+ const missing=renderReport(reportFacts({scope:{tasks:[]},workflow:'',scopeAvailable:false},{measurable:false}));assert.doesNotMatch(missing,/Готовы к следующему шагу/);
+});

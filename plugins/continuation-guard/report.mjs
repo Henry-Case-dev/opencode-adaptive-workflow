@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {closed,deliveryRecorded,taskIndex,queueProgress} from './core.mjs';
+import {closed,deliveryRecorded,taskIndex,queueProgress,certifiedReadyQueueIds} from './core.mjs';
 const exec=promisify(execFile);
 const digest=s=>crypto.createHash('sha256').update(s).digest('hex');
 const unknown='[????????????????????] неизвестно';
@@ -170,7 +170,7 @@ export function reportFacts(state,progress,previous=null){
   const validIds=new Set(validRows.map(r=>r.id));
   const conflictingIds=[...new Set(state.scope.tasks.filter(r=>r&&typeof r.id==='string'&&r.id.trim()&&!validIds.has(r.id)).map(r=>r.id))];
   const malformedCount=state.scope.tasks.filter(r=>!r||typeof r.id!=='string'||!r.id.trim()).length;
-  return {unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,hasMaps:progress?.hasMaps??(!!progress?.requirements_measurable||!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length),mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
+  return {readyCandidates:state.scopeAvailable===false||state.scope.schema!=='openworkflow-progress-scope-v1'?null:certifiedReadyQueueIds(state.scope).length,unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,hasMaps:progress?.hasMaps??(!!progress?.requirements_measurable||!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length),mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
 }
 const one=(facts,k)=>facts.fields[k]?.length===1?facts.fields[k][0]:undefined;
 // Only an explicit version at the start of a current production claim. Never
@@ -238,6 +238,7 @@ export function renderReport(facts,prose={},now=Date.now(),revision=''){
   }
   lines.push('', localDelivery?'**Доставка**':'**На сервере**','',versionText+' '+value('production'), '', '**Выполнено**','',value('completed'), '', '**Сейчас в работе**','',value('active'));
   if(fb.running)lines.push('',`Запущено агентов: ${fb.running}. Их завершение пока не подтверждено.`);
+  if(Number.isSafeInteger(facts.readyCandidates))lines.push('',`Готовы к следующему шагу по реестру: ${facts.readyCandidates}. Возможность одновременной работы зависит от пересечений задач и доступных ресурсов.`);
   const diagnoses=[['terminal-unreconciled','есть событие завершения хода или задания, но окончание работы и доставка результата ещё не согласованы'],['silence-unverified','долго не присылали наблюдаемых событий; зависание не доказано'],['permission-wait','ожидают разрешения'],['permission-unknown','состояние разрешений не подтверждено'],['observed','обнаружены, но состояние исполнения пока неизвестно']];
   const notices=diagnoses.map(([state,description])=>({count:(facts.observed??[]).filter(a=>a.state===state).length,description})).filter(x=>x.count);
   if(notices.length){lines.push('', '**Состояние исполнителей**','',...notices.map(x=>`- Агентов: ${x.count} — ${x.description}.`));}

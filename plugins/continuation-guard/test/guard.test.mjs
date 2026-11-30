@@ -825,3 +825,78 @@ test('v4.1 status report after manual interruption is read-only and does not rea
   assert.match(report,/состояние проекта/);h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
  }finally{await h.cleanup()}
 });
+
+// v4.2: real scheduling is delegated to the primary; wake only to reconsider
+// safe work, not to claim that all ready rows are disjoint.
+const readyRow=(id,blocked_by=[],priority='P1')=>({id,title:id,status:'READY',priority,blocked_by,queue_position:2});
+test('v4.2 one child permission does not swallow another result or independent candidates',async()=>{
+ const h=await livenessFixture({listIds:['ses_slow','ses_permission','ses_done']});try{
+  const scope={schema:baseScope().schema,tasks:[{id:'a',status:'BUILDING'},readyRow('free'),readyRow('depends',['a'])]};
+  await fs.writeFile(path.join(h.repo,'plans','progress_scope.json'),JSON.stringify(scope));
+  h.ctx.permission.list=async ({sessionID})=>sessionID==='ses_permission'?[{id:'p'}]:[];
+  h.setTime(195000);
+  for(const id of ['ses_permission','ses_done'])await h.guard.onEvent({type:'session.execution.succeeded',properties:{sessionID:id}});
+  await h.guard.check();await h.guard.check();
+  assert.equal(h.synthetic.length,1);assert.match(h.synthetic[0].text,/ses_done: result-ready/);
+  assert.doesNotMatch(h.synthetic[0].text,/ses_permission: result-ready/);assert.match(h.synthetic[0].text,/готовые записи \(1\)/);assert.equal(h.admissions.length,0);
+ }finally{await h.cleanup()}
+});
+test('v4.2 acknowledged independent handoff never also queues ordinary resume for same root turn',async()=>{
+ const h=await livenessFixture();try{
+  await fs.writeFile(path.join(h.repo,'plans','progress_scope.json'),JSON.stringify({schema:baseScope().schema,tasks:[{id:'a',status:'BUILDING'},readyRow('free')]}));
+  h.setTime(195000);await h.guard.check();assert.equal(h.synthetic.length,1);
+  h.busy.clear();await h.guard.onEvent({type:'session.execution.succeeded',properties:{sessionID:'ses_slow'}});
+  h.setTime(300000);await h.guard.check();assert.equal(h.admissions.length,0);assert.equal(h.synthetic.length,1);
+ }finally{await h.cleanup()}
+});
+test('v4.2 verified native background snapshot does not need history enumeration',async()=>{
+ let listCalls=0;
+ const h=await harness({listFn:async()=>{listCalls++;throw Error('history unavailable')}});try{
+  await h.markRunning();await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});
+  h.setTime(120000);await h.ended();h.setTime(195000);await h.guard.check();
+  assert.equal(h.admissions.length,1);assert.equal(listCalls,0);
+ }finally{await h.cleanup()}
+});
+test('v4.2 previously confirmed finished workers absent from native roster are not polled again',async()=>{
+ const h=await livenessFixture({listIds:['ses_slow','ses_old']});try{
+  let oldProbes=0;const wait=h.ctx.session.wait;
+  h.ctx.session.wait=async args=>{if(args.sessionID==='ses_old')oldProbes++;return wait(args)};
+  h.setTime(195000);await h.guard.check();assert.equal(oldProbes,1);
+  await h.hooks['experimental.idle']({sessionID:'ses_root',background:[{kind:'subagent',childID:'ses_slow'}]});
+  await h.guard.check();assert.equal(oldProbes,1);assert.equal(h.admissions.length,0);
+  // Reusing the exact child invalidates its historical quiescence.
+  h.busy.add('ses_old');await h.guard.onEvent({type:'session.execution.started',properties:{sessionID:'ses_old'}});
+  await h.guard.check();assert.equal(oldProbes,2);assert.equal(h.admissions.length,0);
+ }finally{await h.cleanup()}
+});
+test('v4.2 root must not resume when its idle roster changes during an asynchronous probe',async()=>{
+ const h=await livenessFixture({busyIds:[]});try{
+  const wait=h.ctx.session.wait;let changed=false;
+  h.ctx.session.wait=async args=>{if(args.sessionID==='ses_slow'&&!changed){changed=true;await h.hooks['experimental.idle']({sessionID:'ses_root',background:[{kind:'shell',id:'shell_live'}]});}return wait(args)};
+  h.setTime(195000);await h.guard.check();assert.equal(h.admissions.length,0);assert.equal(h.synthetic.length,0);
+ }finally{await h.cleanup()}
+});
+test('v4.2 dispatch hint only counts real registered next-stage candidates on authorized primary work',async()=>{
+ const scope={schema:baseScope().schema,tasks:[{id:'a',status:'BUILDING'},readyRow('free'),readyRow('dep',['a']),readyRow('urgent',[],'P0')]};
+ const h=await harness({scope,reportFixture:true});try{
+  const event={sessionID:'ses_root',agent:'Orchestrator',system:[]};await h.hooks.context(event);
+  const hints=()=>event.system.filter(x=>x.text?.startsWith('QUEUE DISPATCH:'));
+  assert.equal(hints().length,1);assert.match(hints()[0].text,/2 registered task/);assert.match(hints()[0].text,/not proof of independence/);
+  await h.hooks.context(event);assert.equal(hints().length,1);
+  const child={sessionID:'ses_child',agent:'Builder',system:[]};await h.hooks.context(child);assert.equal(child.system.length,0);
+ }finally{await h.cleanup()}
+});
+
+test('v4.2 a genuinely new completed child is not lost behind unchanged-queue retry protection',async()=>{
+ const h=await harness({reportFixture:true});try{
+  await h.markRunning();h.setTime(120000);await h.ended();h.setTime(200000);await h.guard.check();
+  h.setTime(210000);await h.hooks.context({sessionID:'ses_root',agent:'Orchestrator'});h.setTime(220000);await h.ended();h.setTime(320000);await h.guard.check();
+  assert.equal(h.admissions.length,2);
+  h.setTime(330000);await h.hooks.context({sessionID:'ses_root',agent:'Orchestrator'});
+  const get=h.ctx.session.get;h.ctx.session.get=async x=>x.sessionID==='ses_new'?{id:'ses_new',parentID:'ses_root',agent:'Builder'}:get(x);
+  await h.guard.onEvent({type:'session.execution.started',properties:{sessionID:'ses_new'}});
+  h.setTime(340000);await h.hooks['experimental.idle']({sessionID:'ses_root',background:[{kind:'subagent',childID:'ses_new'}]});await h.ended();
+  h.setTime(440000);await h.guard.onEvent({type:'session.execution.succeeded',properties:{sessionID:'ses_new'}});
+  await h.guard.check();await h.guard.check();assert.equal(h.admissions.length,2);assert.equal(h.synthetic.length,1);assert.match(h.synthetic[0].text,/ses_new: result-ready/);
+ }finally{await h.cleanup()}
+});

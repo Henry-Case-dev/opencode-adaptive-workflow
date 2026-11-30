@@ -1,5 +1,5 @@
 /**
- * OpenCode V2 continuation guard (v5.1.0). Opts in implicitly only through a real primary
+ * OpenCode V2 continuation guard (v5.2.0). Opts in implicitly only through a real primary
  * Orchestrator MODEL CONTEXT hook; NEVER parses user text or starts stale sessions.
  * Uses V2 session.execution.* lifecycle, not deprecated session.idle.
  */
@@ -12,7 +12,7 @@ import { normalizePath, evaluateWork, sessionMatches, eventSessionId, eventReaso
 import {createReporter,publishedReport,containsReport} from './report.mjs';
 import {createTelemetry} from './telemetry.mjs';
 
-const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Назначь следующую безопасную работу по всей очереди, даже если предыдущий релиз завершён или другая задача ждёт владельца. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем полный отчёт.';
+const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Обработай готовые результаты и запусти все реально независимые доступные задачи нативными фоновыми subagent, не ожидая завершения остальных. Приоритет определяет порядок назначения, а не глобальный барьер. Проверь границы записи и общие ресурсы; не запускай дубликаты. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем полный отчёт.';
 const defaults = Object.freeze({enabled:true,pollMs:20000,minIdleMs:60000,cooldownMs:90000,
   maxAttemptsWithoutProgress:2,maxIdleAgeHours:8,dryRun:false,sessionLeaseHours:36,agent:'Orchestrator',reportEnabled:true,livenessSilenceMinutes:30});
 const empty = () => ({version:4,armedSessionId:null,agent:null,armedUntil:0,
@@ -171,7 +171,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);
       }
       if(!cfg.enabled)return;
-      const {decision,stamps}=await eligibility();
+      const {decision,stamps,scope}=await eligibility();
       if(!decision.ok){
         if(s.armedSessionId===id)await clear(decision.reason);return;
       }
@@ -194,6 +194,13 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       if(s.suspended && !s.pendingOwnerPrompt)return;
       const fresh=s.armedSessionId!==id;
       if(fresh){s=empty();runningChildren.clear();nativeIdleFor=null;}
+      if(Array.isArray(event.system)){
+        const readyCount=certifiedReadyQueueIds(scope).length;
+        const prefix='QUEUE DISPATCH:';
+        const existing=event.system.findIndex(p=>p?.type==='text'&&p.text?.startsWith(prefix));
+        if(existing>=0)event.system.splice(existing,1);
+        if(readyCount)event.system.push({type:'text',text:`${prefix} ${readyCount} registered task(s) have satisfied recorded prerequisites. Review the whole queue now; dispatch all actually independent next stages with native background subagents before waiting. Check existing assignments, write/resource conflicts and permissions; registry readiness is not proof of independence. Multiple instances of a role are normal. Do not start a status-only worker or wait for an entire group.`});
+      }
       if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
       if(cfg.reportEnabled&&!cfg.dryRun&&!event.system?.some?.(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'))){injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);}
       // Retain terminal observations for this root: paginated inventory may
@@ -335,9 +342,8 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(disposed)return;
     if(event?.sessionID!==s.armedSessionId){if(event?.sessionID===reportRoot)await verifyReportBoundary(reportRoot,{allowRepair:true});return;}
     if(!Array.isArray(event.background))return;
-    nativeIdleFor={root:event.sessionID,started:s.lastStartedAt};
+    nativeIdleFor={root:event.sessionID,started:s.lastStartedAt,children:new Set()};
     let complete=true;
-    const children=s.childSessions??(s.childSessions={});
     for(const job of event.background){
       // A running background shell/image is also real work: never declare
       // the root quiescent while it exists. Only subagent children can be
@@ -346,6 +352,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       const id=job.childSessionID??job.childID??job.subagentSessionID??
         (job.sessionID!==s.armedSessionId?job.sessionID:null);
       if(typeof id!=='string'||!id){complete=false;continue;}
+      nativeIdleFor.children.add(id);
       const record=rememberChild(id);if(typeof job.jobID==='string'&&/^[A-Za-z0-9_-]{1,160}$/.test(job.jobID))record.jobID=job.jobID;
     }
     s.nativeOtherBackground=!complete;
@@ -363,15 +370,27 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   async function ensureChildrenQuiescent(rootID){
     const lease=s;const rootStart=s.lastStartedAt;
     const children=new Set([...Object.keys(s.childSessions??{}),...runningChildren]);
-    let inventoryComplete=false;
-    if(typeof ctx.session.list==='function'){
+    // A complete native idle snapshot is the current background roster, not
+    // a list of every historical conversation. Only omit previously verified
+    // quiescent children that are absent from this snapshot. After event loss
+    // or restart, fall back to the full native inventory and fresh probes.
+    const snapshot=nativeIdleFor?.root===rootID&&nativeIdleFor.started===rootStart&&s.childCoverage&&!s.nativeOtherBackground?nativeIdleFor:null;
+    const currentSnapshot=()=>!snapshot||(nativeIdleFor===snapshot&&s.childCoverage&&!s.nativeOtherBackground);
+    if(snapshot){
+      for(const id of snapshot.children)children.add(id);
+      for(const id of children){const r=s.childSessions[id];
+        if(r?.waitConfirmed&&terminalStates.has(r.state)&&!r.diagnosis&&!runningChildren.has(id)&&!snapshot.children.has(id))children.delete(id);
+      }
+    }
+    let inventoryComplete=!!snapshot;
+    if(!snapshot&&typeof ctx.session.list==='function'){
       let cursor=null;const cursors=new Set();
       for(let pageNo=0;pageNo<12;pageNo++){
         const params=cursor?{cursor,limit:100}:{directory:repo,parentID:rootID,limit:100};
         let response;
         try{response=await bounded(ctx.session.list(params),10000,'list-children')}
         catch{return {ok:false,reason:'child-inventory-error'}}
-        if(s!==lease||s.armedSessionId!==rootID||s.lastStartedAt!==rootStart)return {ok:false,reason:'child-probe-superseded'};
+        if(s!==lease||s.armedSessionId!==rootID||s.lastStartedAt!==rootStart||!currentSnapshot())return {ok:false,reason:'child-probe-superseded'};
         const rows=Array.isArray(response)?response:
           (response?.items??response?.data?.items??response?.sessions??response?.data?.sessions??
           (Array.isArray(response?.data)?response.data:undefined));
@@ -399,7 +418,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
           return {id,ok:true,r,state,observedAt};}
         catch{return {id,ok:false,r,state,observedAt};}
       }));
-      if(s!==lease||s.armedSessionId!==rootID||s.lastStartedAt!==rootStart)return {ok:false,reason:'child-probe-superseded'};
+      if(s!==lease||s.armedSessionId!==rootID||s.lastStartedAt!==rootStart||!currentSnapshot())return {ok:false,reason:'child-probe-superseded'};
       for(const probe of results){
         const {id,r,state,observedAt}=probe;
         if(s.childSessions[id]!==r||r.state!==state||r.at!==observedAt){pending.push(id);continue;}
@@ -426,16 +445,17 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
           try{const perms=await bounded(ctx.permission.list({sessionID:id}),3000,'child-permission');
             const n=safePermissionCount(perms);if(n===null)diagnosis='permission-unknown';else if(n>0)diagnosis='permission-wait';}
           catch{diagnosis='permission-unknown';}
-          if(s!==lease||s.lastStartedAt!==rootStart||s.childSessions[id]!==r||r.state!==state||r.at!==observedAt)return {ok:false,reason:'child-probe-superseded'};
+          if(s!==lease||s.lastStartedAt!==rootStart||!currentSnapshot()||s.childSessions[id]!==r||r.state!==state||r.at!==observedAt)return {ok:false,reason:'child-probe-superseded'};
           if(diagnosis!==r.diagnosis){r.diagnosis=diagnosis;changed=true;await logEvent('child-liveness-anomaly',{sessionId:id,parentID:rootID,diagnosis,quietMs:Math.max(0,quiet)});}
           if(['terminal-unreconciled','silence-unverified'].includes(diagnosis))signals.push({id,r,kind:diagnosis});
         }
       }
     }
     if(changed){await save();if(reportCandidate===rootID&&lastConfig?.reportEnabled&&!lastConfig?.dryRun)void reporter.prewarm(rootID,reportEpoch);}
-    if(rosterUnverified)return {ok:false,reason:'child-roster-unverified',childID:pending[0],signals};
-    if(pending.length)return {ok:false,reason:'child-still-running-or-unknown',childID:pending[0],signals};
-    return {ok:true,observed:ids.length,signals};
+    if(!currentSnapshot())return {ok:false,reason:'child-probe-superseded'};
+    if(rosterUnverified)return {ok:false,reason:'child-roster-unverified',childID:pending[0],pending,signals};
+    if(pending.length)return {ok:false,reason:'child-still-running-or-unknown',childID:pending[0],pending,signals};
+    return {ok:true,observed:Object.keys(s.childSessions??{}).length,signals};
   }
   // Separate diagnostic handoff, not a second engineering scheduler. It may
   // notify an already active root of a result/anomaly while other lanes live.
@@ -443,14 +463,15 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   async function notifyLiveness(status,cfg,data,{stale=false}={}){
     const id=s.armedSessionId,ended=s.lastSucceededAt,started=s.lastStartedAt,lease=s;
     if(!id||!ended||ended<started||s.suspended||s.pendingOwnerPrompt||cfg.dryRun||typeof ctx.session.synthetic!=='function')return;
-    if(now()-ended<cfg.minIdleMs||automaticPromptInFlight)return;
+    if(now()-ended<cfg.minIdleMs||automaticPromptInFlight||s.lastAttemptForEnd===ended)return;
     const valid=()=>!disposed&&s===lease&&s.armedSessionId===id&&s.lastStartedAt===started&&s.lastSucceededAt===ended&&!s.suspended&&!s.pendingOwnerPrompt&&s.armedUntil>=now();
     const signals=(status.signals??[]).filter(x=>!s.livenessNotices?.[incidentKey(x.id,x.r,x.kind)]);
     // Wake once to reconcile independent ready work even if another child
     // remains live. This is not a dispatch or permission to touch its scope.
     const readyIds=certifiedReadyQueueIds(data.scope);
-    const readyKey=readyIds.length&&status.reason==='child-still-running-or-unknown'
-      ?crypto.createHash('sha256').update(JSON.stringify([id,'ready',readyIds,fingerprint(data.scope)])).digest('hex'):null;
+    const nativeIdle=nativeIdleFor?.root===id&&nativeIdleFor.started===started;
+    const readyKey=readyIds.length&&(status.reason==='child-still-running-or-unknown'||(nativeIdle&&['child-roster-unverified','child-inventory-error','child-inventory-unrecognized','child-inventory-incomplete-or-mismatch','child-inventory-truncated','child-wait-unavailable'].includes(status.reason)))
+      ?crypto.createHash('sha256').update(JSON.stringify([id,'ready-v2',readyIds,[...(status.pending??[])].sort().map(child=>[child,s.childSessions[child]?.startedAt??0])])).digest('hex'):null;
     const readyNotice=readyKey&&!s.livenessNotices?.[readyKey];
     if(!signals.length&&!readyNotice)return;
     // A live sibling does not invalidate a completed sibling's result. But a
@@ -467,11 +488,15 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(safePermissionCount(permissions)!==0||!valid())return;
     const fresh=await eligibility();if(!fresh.decision.ok||fingerprint(fresh.scope)!==fingerprint(data.scope)||!valid())return;
     const stillCurrent=x=>s.childSessions[x.id]===x.r&&(x.kind==='result-ready'?x.r.waitConfirmed&&!x.r.diagnosis:x.r.diagnosis===x.kind);
-    const current=signals.filter(stillCurrent);
-    if(!current.length&&!readyNotice)return;
-    // Recheck permissions of affected children immediately before admission.
-    for(const x of current){try{if(safePermissionCount(await bounded(ctx.permission.list({sessionID:x.id}),3000,'liveness-child-permission'))!==0)return;}catch{return;}}
-    if(!valid()||!current.every(stillCurrent))return;
+    // A permission on one child blocks its own result, not a sibling or
+    // the read-only request to schedule independent work. Root permissions
+    // were checked above. Never use a blocked child's signal as authority.
+    const candidates=signals.filter(stillCurrent);
+    const permissionResults=await Promise.all(candidates.map(async x=>{
+      try{return safePermissionCount(await bounded(ctx.permission.list({sessionID:x.id}),3000,'liveness-child-permission'))===0?x:null;}catch{return null;}
+    }));
+    const current=permissionResults.filter(x=>x&&stillCurrent(x));
+    if(!valid()||(!current.length&&!readyNotice))return;
     const latest=await eligibility();if(!latest.decision.ok||fingerprint(latest.scope)!==fingerprint(data.scope)||!valid()||!current.every(stillCurrent))return;
     const keys=[...current.map(x=>incidentKey(x.id,x.r,x.kind)),...(readyNotice?[readyKey]:[])].sort();
     s.livenessNotices??={};for(const k of keys)s.livenessNotices[k]=now();
@@ -479,10 +504,11 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     // timer-driven stream of prompts. Keep notices across backend restarts.
     await save();if(!valid()||!current.every(stillCurrent))return;
     const requestID=`msg_${crypto.createHash('sha256').update('liveness:'+keys.join(':')).digest('hex').slice(0,24)}`;
-    const details=[...current.map(x=>`${x.id}: ${x.kind}${typeof x.r.jobID==='string'?` (native job ${x.r.jobID})`:''}`),...(readyNotice?['В очереди есть независимые готовые записи; проверь реальные границы записи и разрешения перед назначением.']:[])].join('; ');
+    const details=[...current.map(x=>`${x.id}: ${x.kind}${typeof x.r.jobID==='string'?` (native job ${x.r.jobID})`:''}`),...(readyNotice?[`В очереди есть независимые готовые записи (${readyIds.length}); просмотри очередь и назначь все безопасные независимые задачи, не ограничиваясь одной. Проверь реальные границы записи и разрешения. Не считай готовность по зависимостям доказательством отсутствия конфликтов.`]:[])].join('; ');
     try{
-      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка состояния исполнителей (не поручение владельца): ${details}. Проверь нативное состояние сессии/фонового задания, последний результат и существующий Assignment. result-ready означает только завершение/покой исполнения, не VERIFIED и не подтверждение доставки. terminal-unreconciled — зафиксировано завершение хода или фонового задания, но wait не подтверждает покой; возможны фоновые инструменты. silence-unverified — нет наблюдаемой активности, это не доказательство зависания. Не отменяй по времени, не запускай дубликаты, не удаляй worktree. Если результат уже есть, используй его и обычное ревью. Если доказано, что конкретное фоновое задание осиротело и больше не выполняет никаких действий, используй только реально доступный нативный job API для закрытия; иначе сохрани Assignment и явно сообщи причину. Продолжи независимые готовые задачи только при доказанной непересекающейся области записи и соблюдении действующих разрешений и обязательной технической приёмки. Не жди неизвестного исполнителя, если независимая работа безопасна. Опубликуй обычный полный отчёт.`}),10000,'liveness-synthetic');
-      await logEvent('child-liveness-notice-admitted',{sessionId:id,children:current.map(x=>x.id),stale});
+      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка состояния исполнителей (не поручение владельца): ${details}. Проверь нативное состояние сессии/фонового задания, последний результат и существующий Assignment. result-ready означает только завершение/покой исполнения, не VERIFIED и не подтверждение доставки. terminal-unreconciled — зафиксировано завершение хода или фонового задания, но wait не подтверждает покой; возможны фоновые инструменты. silence-unverified — нет наблюдаемой активности, это не доказательство зависания. Не отменяй по времени, не запускай дубликаты, не удаляй worktree. Если результат уже есть, используй его и обычное ревью. Если доказано, что конкретное фоновое задание осиротело и больше не выполняет никаких действий, используй только реально доступный нативный job API для закрытия; иначе сохрани Assignment и явно сообщи причину. Запусти нативными фоновыми subagent все готовые независимые задачи, которые можно безопасно выполнять сейчас; не жди общего завершения группы. Изолируй рабочие копии и общие ресурсы, соблюдай разрешения. Приоритет — порядок назначения, не глобальная блокировка. Не запускай дубликаты. Не жди неизвестного исполнителя, если независимая работа безопасна. Опубликуй обычный полный отчёт.`}),10000,'liveness-synthetic');
+      if(valid()){s.lastAttemptForEnd=ended;await save();}
+      await logEvent('child-liveness-notice-admitted',{sessionId:id,children:current.map(x=>x.id),readyCandidates:readyNotice?readyIds.length:0,stale});
     }catch(e){await logEvent('child-liveness-notice-unconfirmed',{sessionId:id,message:safeError(e)});}
   }
   async function skipForChildren(rootID){
@@ -515,7 +541,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       }
       const sig=fingerprint(data.scope);
       const verdict=assessAttempt(s,sig,cfg,t);
-      if(!verdict.ok){if(verdict.reason==='stale-idle'){await notifyLiveness(children,cfg,data,{stale:true});return;}if(verdict.reason==='no-progress-cap' && !s.noProgressLogged){
+      if(!verdict.ok){if(verdict.reason==='stale-idle'){await notifyLiveness(children,cfg,data,{stale:true});return;}if(verdict.reason==='no-progress-cap'&&children.signals?.some(x=>!s.livenessNotices?.[incidentKey(x.id,x.r,x.kind)])){await notifyLiveness(children,cfg,data);return;}if(verdict.reason==='no-progress-cap' && !s.noProgressLogged){
         s.noProgressLogged=true;await save();await logEvent('paused-no-progress',{sessionId:s.armedSessionId,attempts:s.attempts});}
         return;
       }
@@ -648,7 +674,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       }
     })();
     if(cfg.enabled)timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
-    await logEvent('plugin-loaded',{version:'5.1.0',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
+    await logEvent('plugin-loaded',{version:'5.2.0',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
     return async()=>{
       disposed=true;ready=false;
       if(timer!==null)clearIntervalFn(timer);
