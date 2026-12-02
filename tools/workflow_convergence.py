@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, evidence-bound detection of non-converging review trajectories.
 
-Optional annotations live in existing progress_scope.json tasks[].convergence;
+Optional historical annotations live in task records; read canonical workflow.db or explicitly selected legacy JSON;
 this module is NOT a second backlog, queue or verdict system. It never stops,
 reruns, approves, alters files or automatically creates an Arbiter assignment.
 """
@@ -269,7 +269,9 @@ def main() -> int:
     p.add_argument("--scope-file", required=True)
     args=p.parse_args()
     try:
-        root=json.loads(Path(args.scope_file).read_text(encoding="utf-8-sig"))
+        from workflow_progress import read_sqlite_scope
+        scope_path=Path(args.scope_file)
+        root=read_sqlite_scope(scope_path) if scope_path.name=='workflow.db' else json.loads(scope_path.read_text(encoding='utf-8-sig'))
         result=audit_scope(root, repo=Path(args.scope_file).resolve().parent.parent)
     except (OSError, ValueError, json.JSONDecodeError) as e:
         print(json.dumps({"state":"UNKNOWN","error":str(e)},ensure_ascii=False))

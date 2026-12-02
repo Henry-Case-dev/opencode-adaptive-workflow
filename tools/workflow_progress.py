@@ -16,11 +16,39 @@ import json
 from pathlib import Path
 import re
 import sys
+import sqlite3
 
 SCHEMA = "openworkflow-coverage-v1"
 SCOPE_SCHEMA = "openworkflow-progress-scope-v1"
 TASK_STATES = {"PENDING", "BUILDING", "REVIEW", "READY_FOR_LIVE", "WAITING_EXTERNAL", "BLOCKED_REAL_HUMAN_GATE", "FAILED", "VERIFIED", "CANCELLED"}
 KNOWN_STATES = {"PENDING", "BUILDING", "REVIEW", "VERIFIED", "FAILED", "BLOCKED_REAL_HUMAN_GATE", "READY_FOR_LIVE"}
+
+
+def read_sqlite_scope(path: Path):
+    """Consistent read-only projection of canonical workflow.db; no JSON export."""
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            conn.execute('BEGIN')
+            meta = {k: json.loads(v) for k, v in conn.execute('SELECT key,value FROM meta')}
+            if meta.get('version') != 1:
+                raise ValueError('unsupported workflow DB schema')
+            tasks = [dict(json.loads(p), revision=r) for p,r in conn.execute('SELECT payload,revision FROM tasks ORDER BY position,id')]
+            by_id = {r['id']: r for r in tasks}
+            for row in tasks:
+                if task_closed(row) or (row.get('status')=='CANCELLED' and row.get('cancellation_reason')):
+                    continue
+                parent = row.get('parent_id')
+                seen = {row['id']}
+                while parent in by_id and parent not in seen:
+                    seen.add(parent)
+                    by_id[parent]['scope_pending_children'] = True
+                    parent = by_id[parent].get('parent_id')
+            return {**meta.get('scope_extras', {}), 'schema': SCOPE_SCHEMA, 'storage_backend': 'sqlite', 'tasks': tasks, 'owner_inputs': meta.get('owner_inputs', []), 'focus': meta.get('focus')}
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise ValueError('workflow.db unavailable: ' + str(exc)) from exc
 
 
 class SnapshotReads:
@@ -58,7 +86,7 @@ class SnapshotReads:
     def json(self, p: Path):
         p = p.resolve()
         if p not in self.objects:
-            self.objects[p] = json.loads(self.text(p))
+            self.objects[p] = read_sqlite_scope(p) if p.name == 'workflow.db' else json.loads(self.text(p))
         return self.objects[p]
 
     def sha(self, p: Path) -> str:
@@ -954,7 +982,7 @@ def delivery_recorded(row):
 
 
 def task_closed(row):
-    return task_status(row) in CLOSED_LEGACY or (task_status(row) == 'DONE' and delivery_recorded(row))
+    return not (isinstance(row, dict) and row.get('scope_pending_children')) and (task_status(row) in CLOSED_LEGACY or (task_status(row) == 'DONE' and delivery_recorded(row)))
 
 
 def task_index(scope):
@@ -993,9 +1021,23 @@ def ready_task_ids(scope):
     ids, _ = task_index(scope)
     targets = {tid for entry in pending_inputs(scope) if isinstance(entry.get('target_task_ids'), list) for tid in entry['target_task_ids'] if isinstance(tid, str)}
     result = []
+    focus = scope.get('focus')
+    admitted = None
+    if focus:
+        admitted = set()
+        stack = [focus.get('task_id')]
+        while stack:
+            tid = stack.pop()
+            if tid in admitted or tid not in ids:
+                continue
+            admitted.add(tid)
+            stack.extend(k for k, r in ids.items() if r.get('parent_id') == tid)
+            stack.extend(k for k in (ids[tid].get('blocked_by') or []) if not task_closed(ids.get(k)))
     for tid, row in ids.items():
+        if (admitted is not None and tid not in admitted) or row.get('assignment') or row.get('scope_pending_children'):
+            continue
         pr = priority_of(row.get('priority'))
-        if task_status(row) not in READY_STATES or pr is None or tid in targets:
+        if (task_status(row) not in READY_STATES and not (scope.get('storage_backend') == 'sqlite' and task_status(row) == 'REVIEW')) or pr is None or tid in targets:
             continue
         blockers = row.get('blocked_by')
         if not isinstance(blockers, list) or not all(nonempty(x) for x in blockers) or len(set(blockers)) != len(blockers):
@@ -1243,7 +1285,7 @@ def present(snap: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Точный счётчик прогресса по активным картам требований")
     parser.add_argument("--map", action="append", default=[], help="Путь к карте требований (устаревший выбор только карт одной задачи)")
-    parser.add_argument("--scope-file", help="Проверяемый реестр всех поручений plans/progress_scope.json; нужен для общего прогресса")
+    parser.add_argument("--scope-file", help="Канонический plans/workflow.db или явно выбранный исторический JSON")
     parser.add_argument("--label", default="активное ТЗ", help="Человекочитаемое название области счёта")
     parser.add_argument("--legacy-audit", action="store_true", help="Адресная диагностика старых карт и доказательств, не штатная приёмка")
     parser.add_argument("--tasks-only", action="store_true", help="Только очередь, без карт требований")

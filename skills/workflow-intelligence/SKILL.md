@@ -8,7 +8,7 @@ metadata:
 ---
 
 # Workflow intelligence
-Use native LSP, exact reads and Git first. `workflow_intel` is an optional disposable repository navigation/cache tool, not state, proof or prerequisite. `locate`/`refs`/`impact` for symbols, `search` for text, `feature_context`/`manifest_validate` only for existing relevant manifest, `test_audit` for candidate duplicate/obsolete/pin/slow tests (verify manually; static counts are not pytest collection), `stats` and `scratch_status` on demand. A failed cache falls back immediately to direct tools. Never force full index or create a manifest for every change. Cache is per worktree under WorkspaceData; no duplicate project database.
+Use native LSP, exact reads and Git first. `workflow_intel` is an optional disposable repository navigation/cache tool, not state, proof or prerequisite. `locate`/`refs`/`impact` for symbols, `search` for text, `feature_context`/`manifest_validate` only for existing relevant manifest, `test_audit` for candidate duplicate/obsolete/pin/slow tests (verify manually; static counts are not pytest collection), `stats` and `scratch_status` on demand. A failed cache falls back immediately to direct tools. Never force full index or create a manifest for every change. Cache is per worktree under WorkspaceData, independent of canonical plans/workflow.db. Never use navigation cache as task state.
 
 Read only the relevant reference when needed:
 - planning.md: canonical queue, recovery, legacy transition.

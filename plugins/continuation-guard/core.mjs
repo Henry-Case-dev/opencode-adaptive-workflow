@@ -67,7 +67,7 @@ export function deliveryRecorded(row){
   const deferred=Object.hasOwn(d,'deferred_req_ids')?d.deferred_req_ids:[];
   return Array.isArray(deferred)&&deferred.every(nonempty)&&new Set(deferred).size===deferred.length;
 }
-export function closed(row){return LEGACY_CLOSED.has(statusOf(row))||(statusOf(row)==='DONE'&&deliveryRecorded(row));}
+export function closed(row){return !row?.scope_pending_children&&(LEGACY_CLOSED.has(statusOf(row))||(statusOf(row)==='DONE'&&deliveryRecorded(row)));}
 const priorityOf=v=>typeof v==='string'&&/^P[0-9]$/i.test(v)?Number(v[1]):Number.isInteger(v)&&v>=0&&v<=9?v:null;
 const posOf=v=>Number.isSafeInteger(v)&&v>0?v:Number.MAX_SAFE_INTEGER;
 export function taskIndex(scope){
@@ -114,14 +114,25 @@ function intakeTargets(scope){
   const inputs=Array.isArray(scope?.owner_inputs)?scope.owner_inputs:[];
   return new Set(inputs.filter(x=>x?.reconciled===false&&Array.isArray(x.target_task_ids)).flatMap(x=>x.target_task_ids));
 }
+/** Exclusive owner-directed focus: include the entire subtree and its real
+ * prerequisites (including their children). No priority-based inference. */
+export function focusScope(scope){
+  if(!scope?.focus)return null;
+  const ids=taskIndex(scope),root=ids.get(scope.focus.task_id),included=new Set();
+  if(!root)return included;
+  const visit=id=>{if(included.has(id)||!ids.has(id))return;included.add(id);const row=ids.get(id);
+    for(const child of ids.values())if(child.parent_id===id)visit(child.id);
+    for(const dep of Array.isArray(row.blocked_by)?row.blocked_by:[])if(!closed(ids.get(dep)))visit(dep);
+  };visit(root.id);return included;
+}
 /** Local quarantine: malformed records/edges never license dispatch of that task.
  * Position is ordering metadata, not a permission or global execution gate. */
 export function certifiedReadyQueueIds(scope){
   if(scope?.schema!=='openworkflow-progress-scope-v1'||!Array.isArray(scope.tasks))return [];
-  const ids=taskIndex(scope),pending=intakeTargets(scope),ready=[];
+  const ids=taskIndex(scope),pending=intakeTargets(scope),ready=[],focus=focusScope(scope);
   for(const row of ids.values()){
     const status=statusOf(row),priority=priorityOf(row.priority);
-    if(!NEW_READY.has(status)||priority===null||pending.has(row.id))continue;
+    if((!NEW_READY.has(status)&&!(scope.storage_backend==='sqlite'&&status==='REVIEW'))||priority===null||pending.has(row.id)||focus&&!focus.has(row.id)||row.assignment||row.scope_pending_children)continue;
     if(!Array.isArray(row.blocked_by)||new Set(row.blocked_by).size!==row.blocked_by.length)continue;
     if(row.blocked_by.some(id=>!nonempty(id)||pending.has(id)||!closed(ids.get(id))))continue;
     if(['delivered_awaiting_evidence','waiting_external','blocked','running','assigned'].includes(String(row.execution_state??'').toLowerCase()))continue;
@@ -146,7 +157,10 @@ export function evaluateWork(scope, workflowText) {
   if(header.inconsistent&&!rescueHandoff)return {ok:false,reason:'checkpoint-ambiguous-no-certified-ready-work'};
   if(header.status==='done'&&!rescueHandoff)return {ok:false,reason:'workflow-not-active'};
   if(header.nextExecution==='none'&&!rescueHandoff)return {ok:false,reason:'no-runnable-transition'};
+  const focus=focusScope(scope);
   const count=[...ids.values()].filter(r=>{
+    if(focus&&!focus.has(r.id)&&!r.assignment)return false;
+    if(r.scope_pending_children&&!r.assignment)return false;
     const st=statusOf(r);
     // A ready-labelled row with an explicit unsatisfied dependency is not
     // executable. Recover assigned/in-progress work separately; do not loop
@@ -188,7 +202,7 @@ export function fingerprint(scope) {
   const admitted = certifiedReadyQueueIds(scope).sort();
   const inputs = (Array.isArray(scope.owner_inputs) ? scope.owner_inputs : [])
     .map(i => `${i?.id || ''}:${i?.reconciled === true ? 'reconciled' : 'open'}`).sort();
-  return JSON.stringify([tasks,inputs,admitted]);
+  return JSON.stringify([tasks,inputs,admitted,scope?.focus?.task_id??null,...(scope?.storage_backend==='sqlite'?[...taskIndex(scope).values()].map(r=>[r.id,r.assignment?.token??null,r.assignment?.child_session??null]).sort():[])]);
 }
 export function assessAttempt(state, sig, cfg, now) {
   if (!state?.armedSessionId || state.suspended || !state.lastSucceededAt || !state.lastStartedAt)

@@ -46,7 +46,7 @@ def workspace_root():
 ROOT = workspace_root()
 MARK = '.opencode-workflow-owned.json'
 SAFE_KINDS = {'probe', 'temp', 'report', 'cache', 'artifact'}
-PROTECTED_NAMES = {'.git', '.hg', '.svn', 'plans', 'backup', 'backups', '.venv', 'venv', 'node_modules'}
+PROTECTED_NAMES = {'workflow.db', 'workflow.db-wal', 'workflow.db-shm', 'workflow.db-journal', '.git', '.hg', '.svn', 'plans', 'backup', 'backups', '.venv', 'venv', 'node_modules'}
 PROTECTED_SUFFIXES = {'.db', '.sqlite', '.sqlite3', '.wal', '.bak', '.pem', '.key', '.pfx'}
 
 

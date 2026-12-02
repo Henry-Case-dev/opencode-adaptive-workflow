@@ -117,6 +117,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply and not args.expected_sha256:
         parser.error("--apply requires --expected-sha256")
     repo = args.repo.resolve()
+    if (repo / "plans" / "workflow.db").exists():
+        print(json.dumps({"safe": False, "reason": "SQLite is canonical; use workflow_tasks checkpoint, not legacy repair"}))
+        return 2
     checkpoint = repo / "plans" / "workflow_state.md"
     scope_file = repo / "plans" / "progress_scope.json"
     lock = checkpoint.with_name(".workflow_state.md.lock")

@@ -4,7 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {closed,deliveryRecorded,taskIndex,queueProgress,certifiedReadyQueueIds} from './core.mjs';
+import {closed,deliveryRecorded,taskIndex,queueProgress,certifiedReadyQueueIds,focusScope} from './core.mjs';
+import {readWorkflow} from './storage.mjs';
 const exec=promisify(execFile);
 const digest=s=>crypto.createHash('sha256').update(s).digest('hex');
 const unknown='[????????????????????] неизвестно';
@@ -104,10 +105,8 @@ async function read(p){return fs.readFile(p,'utf8');}
 export async function readReportState(repo,{withStamps=true}={}){
   // Missing/corrupt planning inputs are independent. Retain the checkpoint
   // even when a small project has no registered queue; never invent an empty queue.
-  const [scopeResult,workflowResult]=await Promise.allSettled([read(path.join(repo,'plans','progress_scope.json')),read(path.join(repo,'plans','workflow_state.md'))]);
-  const scopeRaw=scopeResult.status==='fulfilled'?scopeResult.value:'';
-  const workflow=workflowResult.status==='fulfilled'?workflowResult.value.replace(/^\uFEFF/,''):'';
-  let scope=null;try{scope=JSON.parse(scopeRaw.replace(/^\uFEFF/,''));}catch{}
+  let data;try{data=await readWorkflow(repo);}catch(e){data={scope:null,workflow:'',backend:'unavailable'};}
+  const scopeRaw=JSON.stringify(data.scope??null),workflow=data.workflow??'';let scope=data.scope;
   const scopeAvailable=scope?.schema==='openworkflow-progress-scope-v1'&&Array.isArray(scope.tasks);
   if(!scopeAvailable)scope={tasks:[]};
   const workflowAvailable=!!workflow.trim();
@@ -128,7 +127,7 @@ export async function readReportState(repo,{withStamps=true}={}){
   })):[];
   // Source headings are needed only for the actual report, not background prose.
   let source='';if(withStamps){try{source=await read(path.join(repo,'plans','current_task.md'));}catch{}}
-  return {scope,workflow,scopeAvailable,workflowAvailable,sourcePrefixes:sourcePrefixes(scope,source),progressRevision:digest(scopeRaw+'\0'+JSON.stringify(stamps)),revision:digest(scopeRaw+'\0'+workflow+'\0'+JSON.stringify(stamps)+'\0'+digest(source))};
+  return {scope,workflow,backend:data.backend,scopeAvailable,workflowAvailable,sourcePrefixes:sourcePrefixes(scope,source),progressRevision:digest(scopeRaw+'\0'+JSON.stringify(stamps)),revision:digest(scopeRaw+'\0'+workflow+'\0'+JSON.stringify(stamps)+'\0'+digest(source))};
 }
 export function taskRows(scope){
   return [...taskIndex(scope).values()].filter(r=>!closed(r)&&!['CANCELLED','USER_EXCLUDED','N/A_WITH_REASON'].includes(statusOf(r))).sort((a,b)=>(Number.isSafeInteger(a.queue_position)&&a.queue_position>0?a.queue_position:Infinity)-(Number.isSafeInteger(b.queue_position)&&b.queue_position>0?b.queue_position:Infinity));
@@ -170,7 +169,7 @@ export function reportFacts(state,progress,previous=null){
   const validIds=new Set(validRows.map(r=>r.id));
   const conflictingIds=[...new Set(state.scope.tasks.filter(r=>r&&typeof r.id==='string'&&r.id.trim()&&!validIds.has(r.id)).map(r=>r.id))];
   const malformedCount=state.scope.tasks.filter(r=>!r||typeof r.id!=='string'||!r.id.trim()).length;
-  return {readyCandidates:state.scopeAvailable===false||state.scope.schema!=='openworkflow-progress-scope-v1'?null:certifiedReadyQueueIds(state.scope).length,unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,hasMaps:progress?.hasMaps??(!!progress?.requirements_measurable||!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length),mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
+  return {focus:state.scope?.focus??null,focusAllowed:focusScope(state.scope),backend:state.backend,readyCandidates:state.scopeAvailable===false||state.scope.schema!=='openworkflow-progress-scope-v1'?null:certifiedReadyQueueIds(state.scope).length,unavailable:state.scopeAvailable===false,checkpointUnavailable:state.workflowAvailable===false,tasks,fields,observed,pending,recentResults,recentIncomplete,lean,conflictingIds,malformedCount,legacyClosed:delivery?.historical_count??null,newRecorded:delivery?.recorded_count??null,hasMaps:progress?.hasMaps??(!!progress?.requirements_measurable||!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length),mapPartial:!!progress?.unmapped_tasks?.length||!!progress?.map_diagnostics?.length,deliveryKnown:!!delivery,deliveryCounts:delivery?{external:deferred.size,reconcile:reconcile.size,optional:optional.size}:null,completedCount:done.length,completedIds:done.map(r=>r.id),completedSince,progress:{delivery:statLine(delivery,!!delivery),tasks:statLine(ok?progress?.tasks:partial?.tasks,ok||!!partial),slices:statLine(req?progress?.slices:partial?.slices,req||!!partial),requirements:statLine(req?progress?.requirements:partial?.requirements,req||!!partial),partial:!!partial,reason:safe([progress?.reason,progress?.requirements_reason].filter(Boolean).join('; '))},queueCertified:progress?.queue_registration_complete===true};
 }
 const one=(facts,k)=>facts.fields[k]?.length===1?facts.fields[k][0]:undefined;
 // Only an explicit version at the start of a current production claim. Never
@@ -227,6 +226,8 @@ export function renderReport(facts,prose={},now=Date.now(),revision=''){
   if(facts.unavailable){lines.splice(2,3,'Прогресс не рассчитан: канонический реестр отсутствует или недоступен.');}
   else if(facts.lean){lines[2]=`- Закрыто по зарегистрированной очереди: ${facts.progress.tasks}`;lines[3]=`- Этапы по имеющимся картам: ${facts.progress.slices}`;lines[4]=`- Требования по имеющимся картам: ${facts.progress.requirements}`;if(!facts.hasMaps)lines.splice(3,2);if(facts.deliveryKnown&&facts.legacyClosed>0)lines.push('',`Записи доставки нового формата: ${facts.newRecorded??0}; исторически закрыто: ${facts.legacyClosed??0} (это не новая проверка сервера).`);if(facts.mapPartial)lines.push('Карты охватывают не все поручения; их показатели справочные.');}
   else if(facts.deliveryKnown){lines.splice(2,0,`- Инженерно завершено (по сохранённым доказательствам): ${facts.progress.delivery}`);lines[3]=`- Поручения полностью подтверждены по реестру: ${facts.progress.tasks}`;}
+  if(facts.backend==='legacy'&&!facts.unavailable)lines.push('','Данные старого реестра показаны только для переноса; для нового исполнения требуется workflow.db.');
+  if(facts.focus)lines.push('',`**Эксклюзивный фокус: ${displayId(facts.focus.task_id)}.** Остальные поручения сохраняются в общей очереди; новые назначения только внутри фокуса и его необходимых зависимостей.`);
   if(facts.checkpointUnavailable)lines.push('','Контрольная точка отсутствует или недоступна; сведения о текущей работе и выпуске ограничены.');
   if(facts.progress.partial&&!facts.unavailable)lines.push('','Прогресс только по проверенному зарегистрированному объёму и учтённым картам; новые требования и/или порядок очереди ещё не подтверждены. Это не общий процент проекта.');
   if(facts.progress.reason)lines.push('',`Ограничение подсчёта: ${facts.progress.reason==='Состояние изменилось во время подсчёта; цифры не подтверждены.'?facts.progress.reason:'Есть неподтверждённые данные. См. очередь и новые поручения ниже.'}`);
@@ -265,7 +266,7 @@ export function renderReport(facts,prose={},now=Date.now(),revision=''){
     const uncertain=row.deliveryReconcile?' — нужно разрешить конкретное расхождение в записи':'';
     const blocker=humanText(row.blocker,220);const waiting=/WAITING|BLOCKED/.test(statusOf(row));const why=waiting?(blocker?' — '+blocker:' — конкретная причина в реестре не указана'):'';
     const position=Number.isSafeInteger(row.position)&&row.position>0?row.position:'Без позиции';
-    const status=(detail??statusNames[String(row.status).toUpperCase()]??'статус не распознан')+(detail?'':uncertain+dep+why);
+    const status=(detail??statusNames[String(row.status).toUpperCase()]??'статус не распознан')+(detail?'':uncertain+dep+why+(facts.focusAllowed&&!facts.focusAllowed.has(row.id)?' — вне активного фокуса':''));
     return `| ${cell(position)} | ${cell(name)} | ${cell(priorityValue)} | ${cell(status)} |`;
   };
   if(engineering.length)lines.push(...tableHeader,...engineering.map(r=>rowLine(r)));
@@ -315,9 +316,9 @@ async function progressSnapshot(repo,pluginDir,signal,state){
   const candidates=process.env.OPENCODE_PYTHON?[[process.env.OPENCODE_PYTHON]]:process.platform==='win32'?[['py','-3'],['python'],['python3']]:[['python3'],['python']];
   for(const [bin,...args] of candidates){
     try{
-      const out=await exec(bin,[...args,script,'--scope-file',path.join(repo,'plans','progress_scope.json'),'--json'],{cwd:repo,signal,env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},maxBuffer:32*1024*1024,timeout:10000});
+      const out=await exec(bin,[...args,script,'--scope-file',path.join(repo,'plans',state.backend==='sqlite'?'workflow.db':'progress_scope.json'),'--json'],{cwd:repo,signal,env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},maxBuffer:32*1024*1024,timeout:10000});
       const detailed=JSON.parse(out.stdout);
-      if(detailed?.projection==='v4'&&detailed.measurable===base.measurable&&detailed.tasks?.done===base.tasks?.done&&detailed.tasks?.total===base.tasks?.total)return {...detailed,hasMaps:true};
+      if(detailed?.projection==='v4'&&detailed.measurable===base.measurable&&detailed.tasks?.done===base.tasks?.done&&detailed.tasks?.total===base.tasks?.total)return {...detailed,...base,hasMaps:true,requirements_measurable:detailed.requirements_measurable,slices:detailed.slices,requirements:detailed.requirements,unmapped_tasks:detailed.unmapped_tasks,map_diagnostics:detailed.map_diagnostics};
       return {...base,map_diagnostics:['Расширенная статистика карт не согласована с текущей очередью.']};
     }catch(e){if(signal?.aborted)throw e;if(e.code!=='ENOENT')break;}
   }

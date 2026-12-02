@@ -1,3 +1,4 @@
+import {readWorkflow} from '../storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -39,7 +40,7 @@ test('attempt limit, cooldown, idle and completion dedupe',()=>{
 });
 
 async function harness({statusText=status,scope=baseScope(),permissions=[],startTime=100000,
-  waitFn=async()=>{},promptFn=null,listFn=async()=>({items:[],cursor:{next:null}}),guardConfig={},reportFixture=false,configMode="merged",noScope=false,noCheckpoint=false}={}){
+  waitFn=async()=>{},promptFn=null,listFn=async()=>({items:[],cursor:{next:null}}),guardConfig={},reportFixture=false,configMode="merged",noScope=false,noCheckpoint=false,nativeStorage=false}={}){
   const repo=await fs.mkdtemp(path.join(os.tmpdir(),'guard-v4-test-'));
   const sub=path.join(repo,'plans');await fs.mkdir(sub);
   if(!noCheckpoint)await fs.writeFile(path.join(sub,'workflow_state.md'),statusText);
@@ -57,15 +58,18 @@ async function harness({statusText=status,scope=baseScope(),permissions=[],start
       if(promptFn)await promptFn(v);return {id:v.id};},
       hook:async(name,fn)=>{hooks[name]=fn;return {dispose:async()=>{delete hooks[name]}}}},
     permission:{list:async()=>permissions},event:{subscribe:async function*(){}},};
-  let reportTool;const synthetic=[];let contextMessages=[];
+  let reportTool,taskTool;const synthetic=[];let contextMessages=[];
   if(reportFixture){
-    ctx.tool={transform:async fn=>{fn({add:t=>{reportTool=t}});return {dispose:async()=>{}}}};
+    ctx.tool={transform:async fn=>{fn({add:t=>{if(t.name==='workflow_report')reportTool=t;else if(t.name==='workflow_tasks')taskTool=t}});return {dispose:async()=>{}}}};
     ctx.session.context=async()=>contextMessages;
     ctx.session.synthetic=async v=>{synthetic.push(v);return {id:v.id}};
   }
-  const guard=await startGuard(ctx,{pluginDir,logger:async(e,v)=>{logs.push({e,...v})},now:()=>now,setIntervalFn:()=>0,clearIntervalFn:()=>{}});
+  // Existing Guard unit scenarios use file fixtures as a deterministic state-reader stub.
+  // New v5 integration scenarios exercise the real SQLite reader and legacy refusal.
+  const stateReader=nativeStorage?readWorkflow:async root=>({...await readWorkflow(root),backend:'sqlite'});
+  const guard=await startGuard(ctx,{pluginDir,stateReader,logger:async(e,v)=>{logs.push({e,...v})},now:()=>now,setIntervalFn:()=>0,clearIntervalFn:()=>{}});
   const dispose=await guard.init();
-  return {repo,guard,ctx,hooks,logs,admissions,synthetic,reportTool,setContextMessages:v=>{contextMessages=v},dispose, setTime:t=>{now=t},
+  return {repo,guard,ctx,hooks,logs,admissions,synthetic,reportTool,taskTool,setContextMessages:v=>{contextMessages=v},dispose, setTime:t=>{now=t},
     markRunning:async()=>{
       await hooks.context({sessionID:'ses_root',agent:'Orchestrator'});
       await guard.onEvent({type:'session.execution.started',properties:{sessionID:'ses_root'}});
@@ -900,3 +904,23 @@ test('v4.2 a genuinely new completed child is not lost behind unchanged-queue re
   await h.guard.check();await h.guard.check();assert.equal(h.admissions.length,2);assert.equal(h.synthetic.length,1);assert.match(h.synthetic[0].text,/ses_new: result-ready/);
  }finally{await h.cleanup()}
 });
+
+test('v5 native workflow tool and Guard/Reporter share SQLite; old JSON no longer determines readiness',async()=>{
+ const h=await harness({reportFixture:true,noScope:true,noCheckpoint:true,nativeStorage:true});try{
+  await h.markRunning();const root='ses_root';const invoke=async(action,args={})=>JSON.parse((await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:root})).content[0].text);
+  assert.ok(h.taskTool);assert.equal((await invoke('diagnose')).exists,false);await invoke('init');await invoke('add',{id:'SQL-1',data:{title:'Проверить хранилище'}});await h.markRunning();assert.equal(h.guard.getState().armedSessionId,root);
+  await fs.writeFile(path.join(h.repo,'plans','progress_scope.json'),JSON.stringify({schema:'openworkflow-progress-scope-v1',tasks:[],owner_inputs:[]}));
+  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;assert.match(report,/SQL-1/);assert.match(report,/0\/1/);
+  await assert.rejects(h.taskTool.execute({action:'init',canonical_root:h.repo},{sessionID:'child'}),/verified primary/);
+  h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
+ }finally{await h.cleanup()}
+});
+test('v5 Build primary may read report without arming automatic orchestration or mutating state',async()=>{
+ const h=await harness({reportFixture:true});try{
+  h.ctx.session.get=async({sessionID})=>({id:sessionID,agent:'Build',directory:h.repo});await h.hooks.context({sessionID:'ses_root',agent:'Build',system:[]});assert.equal(h.guard.getState().armedSessionId,null);
+  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;assert.match(report,/состояние проекта/);
+  await assert.rejects(h.taskTool.execute({action:'init',canonical_root:h.repo},{sessionID:'ses_root'}),/Only the configured Orchestrator/);
+ }finally{await h.cleanup()}
+});
+
+test('v5 refuses to arm automatic continuation from old JSON before SQLite migration',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{await h.markRunning();assert.equal(h.guard.getState().armedSessionId,null);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,0);const r=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;assert.match(r,/старого реестра/);}finally{await h.cleanup()}});
