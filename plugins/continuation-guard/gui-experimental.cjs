@@ -16,7 +16,7 @@ function metric(label,v){const n=el('div',null,'padding:8px 0');if(v&&Number.isF
 function date(t){if(!Number.isFinite(t))return '';return new Date(t).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});}
 function duration(t,now){if(!Number.isFinite(t)||!Number.isFinite(now)||t>now)return '';const m=Math.floor((now-t)/60000);return m<60?`${m} мин`:`${Math.floor(m/60)} ч ${m%60} мин`;}
 function listText(parent,values,empty){const vals=Array.isArray(values)?values.filter(v=>typeof v==='string'&&v.trim()):[];if(!vals.length){if(empty)parent.append(small(empty));return;}if(vals.length===1){parent.append(block('p',vals[0]));return;}for(const v of vals){const n=el('div',null,'display:grid;grid-template-columns:9px minmax(0,1fr);gap:4px;margin:5px 0');n.append(el('span','•'),block('div',v));parent.append(n);}}
-function details(label,key,state,initial=false){const n=el('details',null,'margin:7px 0;max-width:100%');n.open=state.open.has(key)?state.open.get(key):initial;n.append(el('summary',label,'cursor:pointer;line-height:1.5;font-weight:550;overflow-wrap:anywhere'));n.addEventListener('toggle',()=>state.open.set(key,n.open));return n;}
+function details(label,key,state,initial=false){const n=el('details',null,'margin:7px 0;max-width:100%');n.open=state.open.has(key)?state.open.get(key):initial;n.append(el('summary',label,'cursor:pointer;line-height:1.5;font-weight:550;overflow-wrap:anywhere'));n.addEventListener('toggle',()=>{if(n.isConnected!==false)state.open.set(key,n.open);});return n;}
 // A display projection is not a translator: show authored Russian paraphrases or
 // intelligible existing text; retain originals, never manufacture a result.
 function plain(v){return typeof v==='string'?v.replace(/\*\*([^*]+)\*\*/g,'$1').replace(/`([^`]+)`/g,'$1').replace(/^\s*#{1,6}\s+/gm,'').trim():'';}
@@ -117,21 +117,41 @@ function renderDashboard(target,d,state){
 function directoryOf(session){return session?.location?.directory??session?.directory;}
 function sessionKey(session){return JSON.stringify([session?.server?.id??null,session?.id??null,directoryOf(session)??null]);}
 function sameDirectory(a,b){if(typeof a!=='string'||typeof b!=='string')return false;const normalize=s=>{const p=s.replaceAll('\\','/').replace(/\/+$/,'');return /^[a-z]:\//i.test(p)?p.toLowerCase():p;};return normalize(a)===normalize(b);}
-function view(ctx,props){
+// Keep the panel mounted across session routing. The data cache is scoped by
+// server, session and directory, and never substitutes another session's data.
+function view(ctx,props,cache=new Map()){
  const box=el('div',null,'height:100%;width:100%;max-width:100%;overflow:auto;overflow-x:hidden;padding:12px 14px;font-size:13px;line-height:1.45');
  const row=el('div',null,'display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px');const refresh=el('button','Обновить','padding:5px 10px;border:'+border+';border-radius:5px;cursor:pointer;font:inherit');refresh.type='button';const status=small('Чтение…'),body=el('div',null,'width:100%;min-width:0');row.append(refresh,status);box.append(row,body);
- let epoch=0,cleanup=()=>{},busy=false,dirty=false,disposed=false,timer=null,rendered=false,lastKey=null,lastSignature=null;let state={open:new Map(),pages:new Map(),query:'',filter:'all'};
- // A burst of usage events only triggers one read, not one read per event.
- function schedule(){if(disposed)return;if(busy){dirty=true;return;}if(timer!==null)return;timer=setTimeout(()=>{timer=null;void load();},400);}
- async function load(){if(disposed)return;if(busy){dirty=true;return;}if(timer!==null){clearTimeout(timer);timer=null;}busy=true;const e=++epoch,session=props.session,sessionID=session?.id,key=sessionKey(session),directory=directoryOf(session);try{
-   if(!rendered)status.textContent='Чтение…';if(!sessionID)throw Error('Нет выбранной сессии');if(!directory)throw Error('Не определена директория выбранной сессии');const client=session.server?.client??ctx.client;const r=await client.rpc(Dashboard).snapshot({sessionID},{location:{directory}});if(e!==epoch||disposed||sessionKey(props.session)!==key)return;
-   let d=null;try{if(r.dashboard)d=JSON.parse(r.dashboard);}catch{}if(d?.schema===1&&d.sessionID===sessionID){state.latest=d;const showDiagnostics=state.open.get('diagnostics');const signature=JSON.stringify({...d,at:Math.floor(d.at/60000),usage:showDiagnostics?d.usage:null,diagnostics:showDiagnostics?d.diagnostics:null,childDiagnostics:showDiagnostics?d.childDiagnostics:null});if(signature!==lastSignature){const scroll=box.scrollTop,searchFocused=document.activeElement?.type==='search'&&box.contains?.(document.activeElement);renderDashboard(body,d,state);if(searchFocused){const input=body.querySelector?.('input[type=search]');input?.focus({preventScroll:true});}box.scrollTop=scroll;lastSignature=signature;}else if(!rendered)renderDashboard(body,d,state);}
-   else{renderLegacy(body,r.text);if(r.usage)body.append(small(r.usage));lastSignature=null;}
-   rendered=true;status.textContent='Обновлено '+date(d?.at??Date.now());
- }catch(err){if(e===epoch&&!disposed&&sessionKey(props.session)===key){const detail=String(err?.message??err??'Неизвестная ошибка').replace(/[\r\n]+/g,' ').slice(0,400);status.textContent=rendered?'Обновление не удалось; показан прошлый снимок':'Нет подтверждённых данных';if(!rendered)body.replaceChildren(block('p','Панель недоступна. Оркестратор может ответить кратко по запросу.'),small(detail));else status.textContent+=' · '+detail;}}
+ let epoch=0,cleanup=()=>{},busy=false,dirty=false,disposed=false,timer=null,rendered=false,lastKey=null,lastSignature=null,routeReady=false;
+ const freshState=()=>({open:new Map(),pages:new Map(),query:'',filter:'all'});let state=freshState();
+ function validSession(s){return !!(s?.id&&directoryOf(s));}
+ function signature(d){const show=state.open.get('diagnostics');return JSON.stringify({...d,at:Math.floor(d.at/60000),usage:show?d.usage:null,diagnostics:show?d.diagnostics:null,childDiagnostics:show?d.childDiagnostics:null});}
+ function show(d){const sig=signature(d);if(rendered&&sig===lastSignature){state.latest=d;return;}
+   const scroll=box.scrollTop,oldInput=document.activeElement,focused=oldInput?.type==='search'&&box.contains?.(oldInput);const selection=focused?[oldInput.selectionStart,oldInput.selectionEnd]:null;
+   // Build off-screen. A malformed snapshot or render failure must not clear a good report.
+   const staged=el('div'),oldLatest=state.latest,oldRows=state.rowsById;try{renderDashboard(staged,d,state);}catch(err){state.latest=oldLatest;state.rowsById=oldRows;throw err;}
+   body.replaceChildren(staged);state.latest=d;
+   if(focused){const input=body.querySelector?.('input[type=search]');input?.focus({preventScroll:true});if(selection?.every(Number.isInteger))try{input?.setSelectionRange(...selection);}catch{}}
+   box.scrollTop=scroll;lastSignature=sig;rendered=true;
+ }
+ function remember(key,d){cache.delete(key);cache.set(key,{d,state,scroll:box.scrollTop});while(cache.size>12)cache.delete(cache.keys().next().value);}
+ function schedule(){if(disposed||!routeReady)return;if(busy){dirty=true;return;}if(timer!==null)return;timer=setTimeout(()=>{timer=null;void load();},400);}
+ async function load(){if(disposed||!routeReady)return;if(busy){dirty=true;return;}if(timer!==null){clearTimeout(timer);timer=null;}const session=props.session;if(!validSession(session))return;busy=true;const e=++epoch,sessionID=session.id,key=sessionKey(session),directory=directoryOf(session);const current=()=>e===epoch&&!disposed&&routeReady&&sessionKey(props.session)===key;
+ try{
+   if(!rendered)status.textContent='Чтение…';const client=session.server?.client??ctx.client;const r=await client.rpc(Dashboard).snapshot({sessionID},{location:{directory}});if(!current())return;
+   let d=null;try{if(r?.dashboard)d=JSON.parse(r.dashboard);}catch{}
+   if(d?.schema!==1||d.sessionID!==sessionID||!Array.isArray(d.rows)||!Array.isArray(d.active)||!Number.isFinite(d.at))throw Error('Получен неполный или неподходящий снимок');
+   if(d.available===false&&rendered&&state.latest?.available!==false)throw Error('Реестр временно недоступен');
+   show(d);if(d.available!==false)remember(key,d);status.textContent=d.available===false?'Реестр недоступен':'Обновлено '+date(d.at);
+ }catch(err){if(current()){const detail=String(err?.message??err??'Неизвестная ошибка').replace(/[\r\n]+/g,' ').slice(0,400);status.textContent=rendered?'Обновление не удалось; показан прошлый снимок':'Нет подтверждённых данных';if(!rendered){const msg=/verified primary/i.test(detail)?'Отчёт доступен в основной сессии проекта. Вернитесь к оркестратору, чтобы увидеть ход разработки.':'Панель временно недоступна. Попробуйте обновить снимок.';body.replaceChildren(block('p',msg),small(detail));}else status.textContent+=' · '+detail;}}
  finally{busy=false;if(dirty&&!disposed){dirty=false;schedule();}}}
  refresh.addEventListener('click',()=>void load());
- createEffect(()=>{const session=props.session,key=sessionKey(session),directory=directoryOf(session);if(key===lastKey)return;lastKey=key;epoch++;cleanup();cleanup=()=>{};if(timer!==null){clearTimeout(timer);timer=null;}body.replaceChildren();state={open:new Map(),pages:new Map(),query:'',filter:'all'};rendered=false;lastSignature=null;status.textContent='Чтение…';try{const client=session?.server?.client??ctx.client;cleanup=client.rpc(Dashboard).events.on('changed',event=>{if(sessionKey(props.session)===key&&sameDirectory(event?.location?.directory,directory))schedule();});}catch{}void load();});
- onCleanup(()=>{disposed=true;epoch++;if(timer!==null)clearTimeout(timer);cleanup();});return box;
+ createEffect(()=>{const session=props.session;if(!validSession(session)){
+   if(!routeReady)return;routeReady=false;epoch++;cleanup();cleanup=()=>{};if(timer!==null){clearTimeout(timer);timer=null;}status.textContent=rendered?'Переключение сессии; показан предыдущий снимок':'Ожидание сессии';return;
+ }const key=sessionKey(session),directory=directoryOf(session);if(routeReady&&key===lastKey)return;routeReady=true;epoch++;cleanup();cleanup=()=>{};if(timer!==null){clearTimeout(timer);timer=null;}
+   if(key!==lastKey){if(lastKey&&rendered&&state.latest?.available!==false)remember(lastKey,state.latest);lastKey=key;const previous=cache.get(key);state=previous?.state??freshState();rendered=false;lastSignature=null;if(previous){try{show(previous.d);box.scrollTop=previous.scroll;status.textContent='Показан сохранённый снимок; обновляется…';}catch{body.replaceChildren();status.textContent='Чтение…';}}else{body.replaceChildren();status.textContent='Чтение…';}}
+   try{const client=session.server?.client??ctx.client;cleanup=client.rpc(Dashboard).events.on('changed',event=>{if(routeReady&&sessionKey(props.session)===key&&sameDirectory(event?.location?.directory,directory))schedule();});}catch{}void load();
+ });
+ onCleanup(()=>{disposed=true;epoch++;if(timer!==null)clearTimeout(timer);if(lastKey&&rendered&&state.latest?.available!==false)remember(lastKey,state.latest);cleanup();});return box;
 }
-module.exports.default=Plugin.define({setup(ctx){const tab={id:'main',title:'Разработка',closable:'compact'};const open=()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:main`,session);};ctx.add(Panel,{id:'main',region:'side',width:520,list:input=>input.open.includes('main')?[tab]:[],render:props=>view(ctx,props)});ctx.add(MenuItem,()=>({menu:'session.panel',id:'open-workflow',title:'Состояние разработки',icon:'status',run:open}));ctx.add(Command,{id:'open-workflow',title:'Состояние разработки',run:open});}});
+module.exports.default=Plugin.define({setup(ctx){const cache=new Map();const tab={id:'main',title:'Разработка',pinned:true,closable:false,draggable:false};const open=()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:main`,session,{tab:'select'});};ctx.add(Panel,{id:'main',region:'side',width:520,list:()=>[tab],render:props=>view(ctx,props,cache)});ctx.add(MenuItem,()=>({menu:'session.panel',id:'open-workflow',title:'Состояние разработки',icon:'status',run:open}));ctx.add(Command,{id:'open-workflow',title:'Состояние разработки',run:open});}});

@@ -25,3 +25,36 @@ test('v7.3 queue opens readable details before raw legacy source, preserves full
  const detail=find(authored,'Подробности поручения');detail.open=true;detail.listeners.toggle();assert.ok(authored.text.includes(goal.trim()));assert.match(authored.text,/обновление ещё не установлено/);assert.doesNotMatch(authored.text,/f21644b4/);
  const done=mod.exports.rowCard({...row,closed:true,status:'DONE',statusText:'Закрыто',description:'Цель — улучшить ответы.',result:''},d,{open:new Map(),rowsById:new Map()},{mode:'recent'});assert.match(done.text,/Понятный итог пока не записан/);assert.doesNotMatch(done.text,/Цель — улучшить ответы/);
 });
+
+test('GUI hotfix: pinned tab is independent of per-session open state; snapshots never cross routes',async()=>{
+ const source=await fs.readFile(new URL('../gui-experimental.cjs',import.meta.url),'utf8'),mod={exports:{}},registered={},effects=[],cleanups=[];
+ const requests=[];let session,handler,unsub=0;
+ const client={rpc:()=>({snapshot:({sessionID})=>new Promise((resolve,reject)=>requests.push({sessionID,resolve,reject})),events:{on:(name,fn)=>{handler=fn;return()=>{unsub++}}}})};
+ const mkSession=(id,directory='C:/Code/project')=>({id,directory,server:{id:'local',client}});
+ const snapshot=(id,title='Первый проект')=>({dashboard:JSON.stringify({schema:1,sessionID:id,at:100000,available:true,progress:{done:1,total:2},active:[],rows:[],focus:{title},recent:[]})});
+ const require=id=>id==='@opencode/plugin/gui'?{Plugin:{define:x=>x},Panel:'Panel',MenuItem:'MenuItem',Command:'Command'}:id==='@opencode/plugin/rpc'?{Rpc:{define:x=>x}}:id==='solid-js'?{createEffect:f=>{effects.push(f);f()},onCleanup:f=>cleanups.push(f)}:(()=>{throw Error(id)})();
+ vm.runInNewContext(source,{module:mod,require,document:{createElement:t=>new Node(t)},setTimeout,clearTimeout});
+ session=mkSession('a');mod.exports.default.setup({id:'workflow.continuation-guard',client,sessions:{current:()=>session},layout:{open:()=>{}},add:(k,v)=>registered[k]=v});
+ const panel=registered.Panel;const tab=panel.list({open:[]})[0];assert.equal(tab.pinned,true);assert.equal(tab.closable,false);assert.equal(panel.list({open:['main']})[0],tab);
+ const node=panel.render({get session(){return session}});requests[0].resolve(snapshot('a'));await pause(0);assert.match(node.text,/Первый проект/);
+ // Transient route removal does not destroy a valid snapshot or start a request.
+ session=undefined;effects[0]();assert.match(node.text,/Первый проект/);assert.match(node.text,/Переключение сессии/);assert.equal(requests.length,1);
+ session=mkSession('a');effects[0]();assert.match(node.text,/Первый проект/);assert.equal(requests.length,2);
+ // A late response from A cannot appear in B; B has no cached data yet.
+ session=mkSession('b','C:/Code/other');effects[0]();assert.doesNotMatch(node.text,/Первый проект/);requests[1].resolve(snapshot('a','Опоздавший снимок'));await pause(450);assert.equal(requests[2].sessionID,'b');assert.doesNotMatch(node.text,/Опоздавший снимок/);
+ requests[2].resolve(snapshot('b','Второй проект'));await pause(0);assert.match(node.text,/Второй проект/);
+ session=mkSession('a');effects[0]();assert.match(node.text,/Первый проект/);assert.doesNotMatch(node.text,/Второй проект/);
+ requests[3].resolve(snapshot('a','Обновлённый проект'));await pause(0);assert.match(node.text,/Обновлённый проект/);
+ cleanups.forEach(f=>f());assert.ok(unsub>=3);
+});
+
+test('GUI hotfix: malformed, unavailable and render-failing snapshots retain last valid body; recovery succeeds',async()=>{
+ const source=await fs.readFile(new URL('../gui-experimental.cjs',import.meta.url),'utf8'),mod={exports:{}},registered={},cleanups=[];let value;
+ const base={schema:1,sessionID:'a',at:100000,available:true,progress:{done:1,total:2},active:[],rows:[],focus:{title:'Сохранённая задача'},recent:[]};
+ const client={rpc:()=>({snapshot:async()=>value,events:{on:()=>()=>{}}})};const session={id:'a',directory:'C:/project',server:{id:'local',client}};
+ const require=id=>id==='@opencode/plugin/gui'?{Plugin:{define:x=>x},Panel:'Panel',MenuItem:'MenuItem',Command:'Command'}:id==='@opencode/plugin/rpc'?{Rpc:{define:x=>x}}:id==='solid-js'?{createEffect:f=>f(),onCleanup:f=>cleanups.push(f)}:(()=>{throw Error(id)})();
+ vm.runInNewContext(source,{module:mod,require,document:{createElement:t=>new Node(t)},setTimeout,clearTimeout});mod.exports.default.setup({id:'workflow.continuation-guard',client,sessions:{current:()=>session},layout:{open:()=>{}},add:(k,v)=>registered[k]=v});
+ value={dashboard:JSON.stringify(base)};const node=registered.Panel.render({session});await pause(0);const body=node.children[1],stable=body.children[0],refresh=node.children[0].children[0];
+ for(const invalid of [{dashboard:'not JSON'},{dashboard:JSON.stringify({...base,sessionID:'wrong'})},{dashboard:JSON.stringify({...base,available:false})},{dashboard:JSON.stringify({...base,active:[null]})}]){value=invalid;refresh.listeners.click();await pause(0);assert.equal(body.children[0],stable);assert.match(node.text,/Сохранённая задача/);assert.match(node.text,/показан прошлый снимок/);}
+ value={dashboard:JSON.stringify({...base,focus:{title:'Новая задача'}})};refresh.listeners.click();await pause(0);assert.notEqual(body.children[0],stable);assert.match(node.text,/Новая задача/);assert.doesNotMatch(node.text,/показан прошлый снимок/);cleanups.forEach(f=>f());
+});
