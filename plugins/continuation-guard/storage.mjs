@@ -61,6 +61,16 @@ function defaultCheckpoint(){return 'Status: in_progress\nHuman gate: none\nNext
 function finishFocus(db){const s=snapshot(db).scope;if(!s.focus)return;const root=s.tasks.find(t=>t.id===s.focus.task_id);const focused=focusScope(s);if(s.owner_inputs.some(i=>i?.reconciled===false&&(!Array.isArray(i.target_task_ids)||!i.target_task_ids.length||i.target_task_ids.some(id=>focused?.has(id)))))return;if(root&&closed(root)&&!s.tasks.some(r=>isDescendant(r,root.id,new Map(s.tasks.map(x=>[x.id,x])))&&!resolvedChild(r)))put(db,'focus',null);}
 function checkRevision(row,args){if(args.revision!==row.revision)throw Error('Stale task revision; read this task again before updating');}
 function safePatch(patch){if(!obj(patch))throw Error('data must be an object');for(const k of ['id','revision','assignment','scope_pending_children','created_at','completed_at','started_at'])if(Object.hasOwn(patch,k))throw Error('Reserved field: '+k);return clone(patch);}
+// Presentation metadata is optional. It never authorizes or blocks work.
+// A changed source invalidates an old paraphrase unless a fresh one accompanies it.
+function withDisplayPatch(row,patch){
+  const next={...row,...patch};
+  const changed=keys=>keys.some(k=>Object.hasOwn(patch,k)&&JSON.stringify(patch[k])!==JSON.stringify(row[k]));
+  if(!Object.hasOwn(patch,'display_goal')&&changed(['title','summary','description','source_note','spec_ref','source_ref']))delete next.display_goal;
+  if(!Object.hasOwn(patch,'display_result')&&changed(['result','delivery','status']))delete next.display_result;
+  if(!Object.hasOwn(patch,'display_title')&&changed(['title']))delete next.display_title;
+  return next;
+}
 function stageReady(scope,row,ready=null){
   const stage=stages[String(row.status).toUpperCase()];if(!stage||row.assignment||closed(row))return null;
   // same admission as Guard, including focus and prerequisites, for each stage.
@@ -97,16 +107,42 @@ export async function readWorkflow(repo){
   const wf=path.join(repo,'plans','workflow_state.md');const workflow=await readOptional(wf);const stamp=await fs.stat(wf).then(x=>x.mtimeMs).catch(()=>0);
   return {scope,workflow,stamp,backend:'legacy'};
 }
-export async function workflowAction(repo,args,{sessionID='local-test'}={}){
+export async function workflowAction(repo,args,{sessionID='local-test',recovery=null}={}){
   const op=args.action;if(op==='diagnose'){const d=await sqliteDriver(),db=d.open(':memory:');try{return {driver:d.name,sqlite_version:stmt(db,'SELECT sqlite_version() AS version').get().version,exists:await exists(file(repo))};}finally{db.close();}}
   const h=await open(repo,{initialize:op==='init'});if(!h)throw Error('No workflow DB. Call workflow_tasks action init for authorized engineering first.');const {db}=h;
   try{return txn(db,()=>{
-    let {scope,workflow}=snapshot(db);const id=args.id;
+    const id=args.id;if(op==='get')return rowById(db,id);
+    let {scope,workflow}=snapshot(db);
     if(op==='init')return {driver:h.driver,storage:'plans/workflow.db',migration:meta(db,'migration'),tasks:scope.tasks.length,focus:scope.focus};
-    if(op==='list'){const ready=certifiedReadyQueueIds(scope),admitted=new Set(ready);return {focus:scope.focus,checkpoint:workflow,ready,tasks:scope.tasks.map(r=>summary(r,scope,admitted)),pending_owner_inputs:scope.owner_inputs.filter(x=>x?.reconciled===false)};}
-    if(op==='get')return rowById(db,id);
+    if(op==='list'){const ready=certifiedReadyQueueIds(scope),admitted=new Set(ready);return {focus:scope.focus,checkpoint:workflow,ready,tasks:scope.tasks.map(r=>({...summary(r,scope,admitted),presentation:{title:!!text(r.display_title),goal:!!text(r.display_goal),result:!!text(r.display_result)}})),pending_owner_inputs:scope.owner_inputs.filter(x=>x?.reconciled===false)};}
+    if(op==='dispatch'){
+      const readyIds=certifiedReadyQueueIds(scope),ready=new Set(readyIds),byId=new Map(scope.tasks.map(r=>[r.id,r]));
+      const compact=r=>({...summary(r,scope,ready),result:typeof r.result==='string'?r.result.slice(0,600):undefined});
+      return {focus:scope.focus,ready:readyIds.map(id=>byId.get(id)).filter(r=>r&&stageReady(scope,r,ready)).map(compact),active:scope.tasks.filter(r=>r.assignment).map(compact),total:scope.tasks.length,closed:scope.tasks.filter(closed).length,pending_owner_inputs:scope.owner_inputs.filter(x=>x?.reconciled===false).map(x=>({id:x.id,target_task_ids:x.target_task_ids}))};
+    }
     if(op==='export')return {scope,checkpoint:workflow,migration:meta(db,'migration')};
     if(op==='integrity')return {check:stmt(db,'PRAGMA quick_check').all(),tasks:scope.tasks.length,driver:h.driver};
+    if(op==='presentation'){
+      // Explicit owner-requested legacy description cleanup only. Never change engineering state,
+      // touch the checkpoint freshness stamp, or invalidate an active worker's revision.
+      const entries=args.data?.rows;if(!Array.isArray(entries))throw Error('presentation requires data.rows array');
+      const keys=['display_title','display_goal','display_result'],seen=new Set(),updated=[],skipped=[];
+      for(const entry of entries){
+        if(!obj(entry)||!text(entry.id)||!Number.isSafeInteger(entry.revision)||seen.has(entry.id)||Object.keys(entry).some(k=>!['id','revision',...keys].includes(k))||!keys.some(k=>Object.hasOwn(entry,k))||keys.some(k=>Object.hasOwn(entry,k)&&(!text(entry[k])||!/[А-Яа-яЁё]/.test(entry[k]))))throw Error('Invalid presentation row; only ID, revision and Russian display fields are allowed');
+        seen.add(entry.id);
+      }
+      for(const entry of entries){
+        const existing=stmt(db,'SELECT payload,revision FROM tasks WHERE id=?').get(entry.id);
+        if(!existing){skipped.push({id:entry.id,reason:'unknown'});continue;}
+        const row={...JSON.parse(existing.payload),revision:existing.revision};
+        if(row.assignment){skipped.push({id:entry.id,reason:'assigned'});continue;}
+        if(row.revision!==entry.revision){skipped.push({id:entry.id,reason:'stale'});continue;}
+        const patch=Object.fromEntries(keys.filter(k=>Object.hasOwn(entry,k)&&entry[k]!==row[k]).map(k=>[k,entry[k]]));
+        if(!Object.keys(patch).length){skipped.push({id:entry.id,reason:'unchanged'});continue;}
+        persist(db,{...row,...patch});updated.push({id:entry.id,revision:row.revision+1});
+      }
+      return {updated,skipped};
+    }
     if(op==='checkpoint'){
       if(!text(args.checkpoint)||!readMachineHeader(args.checkpoint).ok||readMachineHeader(args.checkpoint).inconsistent)throw Error('Provide exactly one valid Status, Human gate and Next execution');
       put(db,'checkpoint',args.checkpoint);touch(db);return {ok:true};
@@ -125,7 +161,15 @@ export async function workflowAction(repo,args,{sessionID='local-test'}={}){
       if(!text(id))throw Error('id required');const data=safePatch(args.data??{});const row={id,title:data.title,status:'READY',priority:'P2',queue_position:scope.tasks.reduce((n,r)=>Math.max(n,Number.isSafeInteger(r.queue_position)?r.queue_position:0),0)+1,blocked_by:[],...data,created_at:now()};
       if(row.status!=='READY'&&row.status!=='BLOCKED')throw Error('New tasks start READY or BLOCKED; reconcile actual historical state separately');validate(row,scope);persist(db,row,true);if(readMachineHeader(workflow).status==='done')put(db,'checkpoint',workflow.replace(/^Status:.*$/mi,'Status: in_progress').replace(/^Next execution:.*$/mi,'Next execution: runnable'));touch(db);return rowById(db,id);
     }
-    let row=rowById(db,id);checkRevision(row,args);
+    let row=rowById(db,id);
+    // Exact replay is safe even if the previous response was lost. Never replace a live child.
+    if(op==='bind'&&row.assignment?.token===args.token&&text(args.child_session)&&row.assignment.child_session===args.child_session)return row;
+    checkRevision(row,args);
+    if(op==='recover'){
+      if(!recovery||recovery.child!==row.assignment?.child_session||recovery.revision!==row.revision||recovery.token!==row.assignment?.token||args.token!==row.assignment?.token||!text(args.reason))throw Error('Recovery needs verified terminal child, current revision/token and a reason; retain any usable result');
+      const next={Builder:'READY',Reviewer:'REVIEW',DevOps:'READY_TO_SHIP'}[row.assignment.role];if(!next)throw Error('Unknown assignment role');
+      row={...row,previous_assignment:row.assignment,recovery_reason:args.reason,assignment:null,status:next,execution_state:null};validate(row,scope);persist(db,row);touch(db);return rowById(db,id);
+    }
     if(op==='claim'||op==='adopt'){
       if(op==='claim'&&args.child_session)throw Error('Claim before starting child; bind the actual session afterwards');
       if(row.assignment&&(op!=='adopt'||text(row.assignment.token)))throw Error('Already assigned; recover existing assignment, do not duplicate');
@@ -134,16 +178,19 @@ export async function workflowAction(repo,args,{sessionID='local-test'}={}){
       if(!role||!['Builder','Reviewer','DevOps'].includes(role)||role!==args.role)throw Error('Task not admitted at requested stage (focus, dependency, assignment, or status)');
       if(op==='adopt'&&(!text(args.child_session)||!text(args.reason)||closed(row)))throw Error('Adopt only known live/unreconciled existing work with actual child and reason');
       if(row.assignment)row.legacy_assignment=row.assignment;row.assignment={token:randomUUID(),role,root_session:sessionID,child_session:args.child_session??null,worktree:args.worktree??null,scope:args.write_scope??null,claimed_at:now()};
-      if(role==='Builder'){row.status='IN_PROGRESS';row.started_at??=now();}else row.status=role==='Reviewer'?'REVIEW':'READY_TO_SHIP';row.execution_state='assigned';persist(db,row);touch(db);return rowById(db,id);
+      if(role==='Builder'){row.status='IN_PROGRESS';row.started_at??=now();}else row.status=role==='Reviewer'?'REVIEW':'READY_TO_SHIP';row.execution_state='assigned';
+      // Optional explanations can accompany a real claim; never accept other task mutations here.
+      if(op==='claim'&&obj(args.data))for(const k of ['display_title','display_goal'])if(text(args.data[k]))row[k]=args.data[k];
+      persist(db,row);touch(db);return rowById(db,id);
     }
     if(op==='bind'||op==='finish'){
       if(!row.assignment||row.assignment.token!==args.token)throw Error('Assignment token mismatch; recover current assignment');
       if(op==='bind'){if(scope.tasks.some(r=>r.id!==id&&r.assignment?.child_session===args.child_session))throw Error('Child already assigned to another task');if(!text(args.child_session)||row.assignment.child_session&&row.assignment.child_session!==args.child_session)throw Error('Cannot replace existing child; reconcile first');row.assignment={...row.assignment,child_session:args.child_session};}
-      else {if(!text(args.reason))throw Error('Finish requires actual child result or verified failed dispatch; never clear by silence');const patch=safePatch(args.data??{});if(patch.status==='CANCELLED'&&!text(args.reason))throw Error('Cancellation requires explicit owner reason');if(!text(patch.status))throw Error('Finish requires actual next status');const allowedNext={Builder:['READY','NEEDS_FIXES','REVIEW','BLOCKED'],Reviewer:['REVIEW','NEEDS_FIXES','READY_TO_SHIP','BLOCKED'],DevOps:['READY_TO_SHIP','NEEDS_FIXES','REVIEW','DONE','BLOCKED']}[row.assignment.role];if(!allowedNext?.includes(patch.status))throw Error('Invalid next stage for assigned role');row={...row,...patch,assignment:null,execution_state:patch.execution_state??null};validate(row,scope);}
+      else {if(!text(args.reason))throw Error('Finish requires actual child result or verified failed dispatch; never clear by silence');const patch=safePatch(args.data??{});if(patch.status==='CANCELLED'&&!text(args.reason))throw Error('Cancellation requires explicit owner reason');if(!text(patch.status))throw Error('Finish requires actual next status');const allowedNext={Builder:['READY','NEEDS_FIXES','REVIEW','BLOCKED'],Reviewer:['REVIEW','NEEDS_FIXES','READY_TO_SHIP','BLOCKED'],DevOps:['READY_TO_SHIP','NEEDS_FIXES','REVIEW','DONE','BLOCKED']}[row.assignment.role];if(!allowedNext?.includes(patch.status))throw Error('Invalid next stage for assigned role');row={...withDisplayPatch(row,patch),assignment:null,execution_state:patch.execution_state??null};validate(row,scope);}
     }else if(op==='update'){
-      const patch=safePatch(args.data??{});if(row.assignment){if(text(row.assignment.token)||!text(args.reason)||patch.execution_state!==null||!text(patch.status))throw Error('Assigned task: use bind/finish; legacy orphan only after verified reconciliation');row={...row,legacy_assignment:row.assignment,assignment:null};}if(patch.status==='CANCELLED'&&!text(args.reason))throw Error('Cancellation requires explicit owner reason');if(patch.status==='DONE'&&row.status!=='DONE'&&!text(args.reason))throw Error('Direct closure only for reconciled actual delivery; give evidence reason');if(patch.status==='CANCELLED')patch.cancellation_reason=args.reason;if(closed(row)&&patch.status&&patch.status!=='DONE'&&patch.status!==row.status&&!text(args.reason))throw Error('Reopening historical completion requires concrete evidence');row={...row,...patch};if(!allowed.has(row.status)&&patch.status===undefined){validate({...row,status:'READY'},scope);}else validate(row,scope);
+      const patch=safePatch(args.data??{});if(row.assignment){if(text(row.assignment.token)||!text(args.reason)||patch.execution_state!==null||!text(patch.status))throw Error('Assigned task: use bind/finish; legacy orphan only after verified reconciliation');row={...row,legacy_assignment:row.assignment,assignment:null};}if(patch.status==='CANCELLED'&&!text(args.reason))throw Error('Cancellation requires explicit owner reason');if(patch.status==='DONE'&&row.status!=='DONE'&&!text(args.reason))throw Error('Direct closure only for reconciled actual delivery; give evidence reason');if(patch.status==='CANCELLED')patch.cancellation_reason=args.reason;if(closed(row)&&patch.status&&patch.status!=='DONE'&&patch.status!==row.status&&!text(args.reason))throw Error('Reopening historical completion requires concrete evidence');row=withDisplayPatch(row,patch);if(!allowed.has(row.status)&&patch.status===undefined){validate({...row,status:'READY'},scope);}else validate(row,scope);
     }else throw Error('Unknown workflow action');
     if(row.status==='DONE')row.completed_at??=now();else if(!closed(row))row.completed_at=null;
     persist(db,row);finishFocus(db);touch(db);return rowById(db,id);
-  },!['list','get','export','integrity'].includes(op));}finally{db.close();}
+  },!['list','get','dispatch','export','integrity'].includes(op));}finally{db.close();}
 }

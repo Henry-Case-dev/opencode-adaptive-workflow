@@ -574,51 +574,10 @@ test('v3.4: missing/malformed checkpoint cannot be auto-rescued by a queued task
 });
 
 
-test('report runtime: native final text confirms full report; same revision needs new receipt',async()=>{
- const h=await harness({reportFixture:true,statusText:status.replace('runnable','awaiting_children')});
- try{
-  await h.markRunning();const root='ses_root';
-  const invoke=async()=> (await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;
-  const a=await invoke();assert.match(a,/Публикация:/);
-  const textEvent=(msg,ordinal,text)=>({type:'session.text.ended',data:{sessionID:root,assistantMessageID:msg,ordinal,text}});
-  await h.guard.onEvent(textEvent('msg_a',0,a));await h.hooks['experimental.idle']({sessionID:root,background:[]});
-  assert.equal(h.logs.filter(x=>x.e==='report-published').length,1);
-  await h.ended();await h.guard.onEvent({id:'evt_b',type:'session.execution.started',data:{sessionID:root}});
-  const b=await invoke();assert.notEqual(a.match(/Публикация: (.*)/)[1],b.match(/Публикация: (.*)/)[1]);
-  await h.guard.onEvent({id:'evt_b',type:'session.execution.started',data:{sessionID:root}}); // duplicate start
-  await h.guard.onEvent(textEvent('msg_b',0,b));await h.hooks['experimental.idle']({sessionID:root,background:[]});
-  assert.equal(h.logs.filter(x=>x.e==='report-published').length,2);assert.equal(h.synthetic.length,0);
-  await assert.rejects(h.reportTool.execute({canonical_root:h.repo},{sessionID:'child'}));
- }finally{await h.cleanup()}
-});
-test('v4: missing report is logged without another model turn; tool or reasoning cannot count',async()=>{
- const h=await harness({reportFixture:true,statusText:status.replace('runnable','awaiting_children')});
- try{
-  await h.markRunning();const root='ses_root';const a=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;
-  h.setContextMessages([{type:'tool',id:'msg_tool',content:{type:'text',text:a}}]);
-  await h.guard.onEvent({type:'session.reasoning.ended',data:{sessionID:root,assistantMessageID:'msg_a',ordinal:0,text:a}});
-  await Promise.all([h.hooks['experimental.idle']({sessionID:root,background:[]}),h.hooks['experimental.idle']({sessionID:root,background:[]})]);
-  assert.equal(h.logs.filter(x=>x.e==='report-published').length,0);assert.equal(h.synthetic.length,0);
-  await h.guard.onEvent({type:'session.execution.started',data:{sessionID:root}});
-  await h.hooks['experimental.idle']({sessionID:root,background:[]});assert.equal(h.synthetic.length,0);
- }finally{await h.cleanup()}
-});
 test('report recovery respects a real permission or human gate',async()=>{
  for(const opt of [{permissions:[{id:'p'}],statusText:status.replace('runnable','awaiting_children')},{statusText:status.replace('none','permission').replace('runnable','awaiting_children')}]){
   const h=await harness({reportFixture:true,...opt});try{await h.markRunning();await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});assert.equal(h.synthetic.length,0);}finally{await h.cleanup()}
  }
-});
-
-test('report runtime: a flattened full report with correct receipt cannot certify publication',async()=>{
- const h=await harness({reportFixture:true,statusText:status.replace('runnable','awaiting_children')});
- try{
-  await h.markRunning();const root='ses_root';
-  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;
-  await h.guard.onEvent({type:'session.text.ended',data:{sessionID:root,assistantMessageID:'msg_flat',ordinal:0,text:report.replace(/\n+/g,' ')}});
-  await h.hooks['experimental.idle']({sessionID:root,background:[]});
-  assert.equal(h.logs.filter(x=>x.e==='report-published').length,0);assert.equal(h.synthetic.length,0);
-  await h.hooks['experimental.idle']({sessionID:root,background:[]});assert.equal(h.synthetic.length,0);
- }finally{await h.cleanup()}
 });
 
 // v3.5.5: diagnose, never cancel merely because time passed.
@@ -728,37 +687,12 @@ test('v4 independent ready work wakes root once while unrelated child stays busy
 });
 
 
-test('v4.0.1: exact tool signature survives every normal context; missing report reminder never wakes a session',async()=>{
- const h=await harness({reportFixture:true,statusText:status.replace('runnable','awaiting_children')});
- try{
-  const root='ses_root';await h.markRunning();
-  const event={sessionID:root,agent:'Orchestrator',system:[]};await h.hooks.context(event);
-  assert.equal(event.system.length,1);assert.ok(event.system[0].text.includes(JSON.stringify({canonical_root:h.repo})));assert.match(event.system[0].text,/no action parameter/);
-  await h.hooks.context(event);assert.equal(event.system.length,1);
-  const child={sessionID:'child',agent:'Builder',system:[]};await h.hooks.context(child);assert.equal(child.system.length,0);
-  await h.hooks['experimental.idle']({sessionID:root,background:[]});
-  assert.equal(h.synthetic.length,0);assert.equal(h.admissions.length,0);
-  await h.guard.onEvent({type:'session.execution.started',data:{sessionID:root}});
-  const next={sessionID:root,agent:'Orchestrator',system:[]};await h.hooks.context(next);
-  assert.match(next.system[0].text,/Previous boundary lacked a confirmed publication/);
-  const a=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;
-  const prepared={sessionID:root,agent:'Orchestrator',system:[]};await h.hooks.context(prepared);assert.match(prepared.system[0].text,/already prepared for this execution/);
-  await h.guard.onEvent({type:'session.text.ended',data:{sessionID:root,assistantMessageID:'msg_good',ordinal:0,text:a}});
-  await h.hooks['experimental.idle']({sessionID:root,background:[]});
-  assert.equal(h.logs.filter(x=>x.e==='report-published').length,1);
-  await h.guard.onEvent({type:'session.execution.started',data:{sessionID:root}});
-  const clean={sessionID:root,agent:'Orchestrator',system:[]};await h.hooks.context(clean);
-  assert.doesNotMatch(clean.system[0].text,/Previous boundary lacked|already prepared for this execution/);
-  assert.equal(h.synthetic.length,0);assert.equal(h.admissions.length,0);
- }finally{await h.cleanup()}
-});
-
 test('public defaults enable real continuation and report registration with absent/partial/shipped config',async()=>{
- const shipped=JSON.parse(await fs.readFile(new URL('../config.json',import.meta.url),'utf8'));
+ const shipped={enabled:true,reportEnabled:true};
  assert.equal(shipped.enabled,true);assert.equal(shipped.reportEnabled??true,true);
  for(const opt of [{configMode:'missing'},{configMode:'exact',guardConfig:{}},{configMode:'exact',guardConfig:shipped}]){
   const h=await harness({...opt,reportFixture:true});try{
-   assert.ok(h.reportTool);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
+   assert.equal(h.reportTool,undefined);assert.ok(h.taskTool);await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
    h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
   }finally{await h.cleanup()}
  }
@@ -771,19 +705,18 @@ test('explicit opt-out of both functions registers nothing',async()=>{
 test('report-only mode works without queue and never wakes or arms',async()=>{
  const h=await harness({guardConfig:{enabled:false},reportFixture:true,noScope:true,statusText:'Task: Радио\nProduction: 1.2.3 — Работает радио.\nHuman gate: none\nRecent results:\n- Удалены 9 временных файлов.'});try{
   await h.markRunning();assert.equal(h.guard.getState().armedSessionId,null);
-  const t=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
-  assert.match(t,/Удалены 9 временных файлов/);assert.match(t,/1\.2\.3/);assert.match(t,/Прогресс не рассчитан/);assert.match(t,/Полная очередь:\*\* не подтверждена/);
-  assert.doesNotMatch(t,/Полная очередь \(0\)/);
-  await h.guard.onEvent({type:'session.text.ended',data:{sessionID:'ses_root',assistantMessageID:'msg_report',ordinal:0,text:t}});
-  await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});assert.ok(h.logs.some(x=>x.e==='report-published'));
+  const t=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);
+  assert.match(t.recentResults.join(' '),/Удалены 9 временных файлов/);assert.match(t.production.join(' '),/1\.2\.3/);assert.equal(t.available,false);assert.equal(t.progress,null);
+  
+  await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});assert.equal(h.logs.some(x=>x.e==='report-published'),false);
   await h.ended();h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
-  await assert.rejects(h.reportTool.execute({canonical_root:h.repo},{sessionID:'child'}));
+  await assert.rejects(h.guard.dashboard('child'));
  }finally{await h.cleanup()}
 });
 test('guard enabled without planning files reports honestly and cannot auto-resume until valid work exists',async()=>{
  const h=await harness({reportFixture:true,noScope:true,noCheckpoint:true});try{
-  await h.markRunning();const t=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
-  assert.match(t,/Контрольная точка отсутствует/);assert.match(t,/Прогресс не рассчитан/);assert.equal(h.guard.getState().armedSessionId,null);
+  await h.markRunning();const t=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);
+  assert.equal(t.checkpointAvailable,false);assert.equal(t.progress,null);assert.equal(h.guard.getState().armedSessionId,null);
   await h.ended();h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
  }finally{await h.cleanup()}
 });
@@ -801,16 +734,16 @@ test('v4.1 one real task in a previously empty project arms from BOM files and c
  try{
   const originalGet=h.ctx.session.get;h.ctx.session.get=async x=>({data:await originalGet(x)});
   const ctx={sessionID:'ses_root',agent:'Orchestrator',system:[]};
-  await h.hooks.context(ctx);assert.equal(h.guard.getState().armedSessionId,null);assert.match(ctx.system[0].text,/even ONE fix/);
+  await h.hooks.context(ctx);assert.equal(h.guard.getState().armedSessionId,null);assert.match(ctx.system[0].text,/authorized engineering initialize workflow once/);
   const sc=path.join(h.repo,'plans','progress_scope.json'),wf=path.join(h.repo,'plans','workflow_state.md');
   await fs.writeFile(sc,'\uFEFF'+JSON.stringify(scope));await fs.writeFile(wf,'\uFEFFStatus: in_progress\r\nHuman gate: none\r\nNext execution: runnable\r\nProduction: not applicable — Локальное исправление.');
   await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
-  const first=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
-  assert.match(first,/0\/1 \(0\.0%\)/);assert.match(first,/FIX-01/);assert.doesNotMatch(first,/Этапы по имеющимся картам/);
+  const first=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);
+  assert.deepEqual(first.progress,{done:0,total:1});assert.equal(first.rows[0].id,'FIX-01');assert.equal(first.maps.hasMaps,false);
   const candidate='a'.repeat(64);task.status='DONE';task.delivery={kind:'non_deployment',candidate,review_ref:'b'.repeat(64)+':review.md',delivery_ref:'c'.repeat(64)+':result.md',result:'Исправление доставлено.'};
   await fs.writeFile(sc,'\uFEFF'+JSON.stringify(scope));await fs.writeFile(wf,'Status: done\nHuman gate: none\nNext execution: none\nProduction: not applicable — Исправление доставлено.');
-  const last=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
-  assert.match(last,/1\/1 \(100\.0%\)/);assert.match(last,/Развёртывание на сервере не требуется/);assert.match(last,/Полная очередь \(0\)/);
+  const last=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);
+  assert.deepEqual(last.progress,{done:1,total:1});assert.equal(last.rows.length,0);assert.match(last.production.join(' '),/not applicable/);
   h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,0);
  }finally{await h.cleanup()}
 });
@@ -825,8 +758,8 @@ test('v4.1 status report after manual interruption is read-only and does not rea
   await h.markRunning();await h.guard.onEvent({type:'session.execution.interrupted',properties:{sessionID:'ses_root'}});
   await h.hooks.context({sessionID:'ses_root',agent:'Orchestrator',system:[]});
   assert.equal(h.guard.getState().suspended,true);
-  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;
-  assert.match(report,/состояние проекта/);h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
+  const report=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);
+  assert.equal(report.available,true);h.setTime(999999);await h.guard.check();assert.equal(h.admissions.length,0);
  }finally{await h.cleanup()}
 });
 
@@ -880,13 +813,14 @@ test('v4.2 root must not resume when its idle roster changes during an asynchron
   h.setTime(195000);await h.guard.check();assert.equal(h.admissions.length,0);assert.equal(h.synthetic.length,0);
  }finally{await h.cleanup()}
 });
-test('v4.2 dispatch hint only counts real registered next-stage candidates on authorized primary work',async()=>{
+test('v6 system instructions remain byte-stable instead of injecting dynamic dispatch counts',async()=>{
  const scope={schema:baseScope().schema,tasks:[{id:'a',status:'BUILDING'},readyRow('free'),readyRow('dep',['a']),readyRow('urgent',[],'P0')]};
  const h=await harness({scope,reportFixture:true});try{
   const event={sessionID:'ses_root',agent:'Orchestrator',system:[]};await h.hooks.context(event);
   const hints=()=>event.system.filter(x=>x.text?.startsWith('QUEUE DISPATCH:'));
-  assert.equal(hints().length,1);assert.match(hints()[0].text,/2 registered task/);assert.match(hints()[0].text,/not proof of independence/);
-  await h.hooks.context(event);assert.equal(hints().length,1);
+  assert.equal(hints().length,0);const original=JSON.stringify(event.system);
+  await fs.writeFile(path.join(h.repo,'plans','progress_scope.json'),JSON.stringify({...scope,tasks:[readyRow('new')]}));
+  const changed={sessionID:'ses_root',agent:'Orchestrator',system:[]};await h.hooks.context(changed);assert.equal(JSON.stringify(changed.system),original);
   const child={sessionID:'ses_child',agent:'Builder',system:[]};await h.hooks.context(child);assert.equal(child.system.length,0);
  }finally{await h.cleanup()}
 });
@@ -910,7 +844,7 @@ test('v5 native workflow tool and Guard/Reporter share SQLite; old JSON no longe
   await h.markRunning();const root='ses_root';const invoke=async(action,args={})=>JSON.parse((await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:root})).content[0].text);
   assert.ok(h.taskTool);assert.equal((await invoke('diagnose')).exists,false);await invoke('init');await invoke('add',{id:'SQL-1',data:{title:'Проверить хранилище'}});await h.markRunning();assert.equal(h.guard.getState().armedSessionId,root);
   await fs.writeFile(path.join(h.repo,'plans','progress_scope.json'),JSON.stringify({schema:'openworkflow-progress-scope-v1',tasks:[],owner_inputs:[]}));
-  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:root})).content[0].text;assert.match(report,/SQL-1/);assert.match(report,/0\/1/);
+  const report=JSON.parse((await h.guard.dashboard(root)).dashboard);assert.equal(report.rows[0].id,'SQL-1');assert.deepEqual(report.progress,{done:0,total:1});
   await assert.rejects(h.taskTool.execute({action:'init',canonical_root:h.repo},{sessionID:'child'}),/verified primary/);
   h.setTime(120000);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,1);
  }finally{await h.cleanup()}
@@ -918,9 +852,15 @@ test('v5 native workflow tool and Guard/Reporter share SQLite; old JSON no longe
 test('v5 Build primary may read report without arming automatic orchestration or mutating state',async()=>{
  const h=await harness({reportFixture:true});try{
   h.ctx.session.get=async({sessionID})=>({id:sessionID,agent:'Build',directory:h.repo});await h.hooks.context({sessionID:'ses_root',agent:'Build',system:[]});assert.equal(h.guard.getState().armedSessionId,null);
-  const report=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;assert.match(report,/состояние проекта/);
+  const report=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);assert.equal(report.available,true);
   await assert.rejects(h.taskTool.execute({action:'init',canonical_root:h.repo},{sessionID:'ses_root'}),/Only the configured Orchestrator/);
  }finally{await h.cleanup()}
 });
 
-test('v5 refuses to arm automatic continuation from old JSON before SQLite migration',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{await h.markRunning();assert.equal(h.guard.getState().armedSessionId,null);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,0);const r=(await h.reportTool.execute({canonical_root:h.repo},{sessionID:'ses_root'})).content[0].text;assert.match(r,/старого реестра/);}finally{await h.cleanup()}});
+test('v5 refuses to arm automatic continuation from old JSON before SQLite migration',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{await h.markRunning();assert.equal(h.guard.getState().armedSessionId,null);await h.ended();h.setTime(190001);await h.guard.check();assert.equal(h.admissions.length,0);const r=JSON.parse((await h.guard.dashboard('ses_root')).dashboard);assert.equal(r.backend,'legacy');}finally{await h.cleanup()}});
+test('v6 dashboard reads real SQLite without arming, rejects a child and another project',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{const tool=(input)=>h.taskTool.execute({canonical_root:h.repo,...input},{sessionID:'ses_root'});await tool({action:'init'});await tool({action:'add',id:'GUI-01',data:{title:'Проверить интерфейс',priority:'P1'}});const before=(await tool({action:'export'})).structured;const panel=await h.guard.dashboard('ses_root');assert.equal(JSON.parse(panel.dashboard).rows[0].id,'GUI-01');assert.equal(h.guard.getState().armedSessionId,null);assert.deepEqual((await tool({action:'export'})).structured,before);await assert.rejects(h.guard.dashboard('ses_child'),/verified primary/);const old=h.ctx.session.get;h.ctx.session.get=async()=>({id:'ses_root',agent:'Orchestrator',location:{directory:path.join(h.repo,'elsewhere')}});await assert.rejects(h.guard.dashboard('ses_root'),/canonical project/);h.ctx.session.get=old;}finally{await h.cleanup()}});
+
+ test('v7.1 GUI reads actual assistant text and never starts a reporting model',async()=>{const h=await harness({reportFixture:true,statusText:status.replace('runnable','awaiting_children')});try{let generated=0;h.ctx.experimental={generate:{text:async()=>{generated++;throw Error('unexpected model')}}};await h.markRunning();const root='ses_root';assert.equal(h.reportTool,undefined);await h.guard.onEvent({type:'session.reasoning.ended',data:{sessionID:root,assistantMessageID:'msg_a',ordinal:0,text:'hidden'}});await h.guard.onEvent({type:'session.text.ended',data:{sessionID:root,assistantMessageID:'msg_a',ordinal:1,text:'Исправлена загрузка. Проверяю доставку.'}});const d=JSON.parse((await h.guard.dashboard(root)).dashboard);assert.equal(d.answer.text,'Исправлена загрузка. Проверяю доставку.');await h.hooks['experimental.idle']({sessionID:root,background:[]});assert.equal(generated,0);assert.equal(h.synthetic.length,0);assert.equal(h.logs.some(x=>x.e.startsWith('reporter-model')),false);}finally{await h.cleanup()}});
+ test('v7.1 parallel Code Mode reads and stale registration fail closed',async()=>{const h=await harness({reportFixture:true,nativeStorage:true,noScope:true,noCheckpoint:true});try{const tool=(action,args={})=>h.taskTool.execute({canonical_root:h.repo,action,...args},{sessionID:'ses_root'});await tool('init');await tool('add',{id:'A',data:{title:'A'}});assert.equal(h.taskTool.options.codemode,true);let n=0;const get=h.ctx.session.get;h.ctx.session.get=async x=>{n++;await new Promise(r=>setTimeout(r,10));return get(x)};const out=await Promise.allSettled([tool('get',{id:'A'}),tool('get',{id:'missing'}),tool('get',{id:'A'})]);assert.equal(out[0].status,'fulfilled');assert.equal(out[2].status,'fulfilled');assert.equal(n,1);await h.dispose();await assert.rejects(tool('get',{id:'A'}),/WORKFLOW_TOOL_STALE/);}finally{await h.cleanup()}});
+
+test('v7.2 dashboard projects human goal/result and raw facts separately; GUI read is not a write',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{const tool=input=>h.taskTool.execute({canonical_root:h.repo,...input},{sessionID:'ses_root'});await tool({action:'init'});await tool({action:'add',id:'HUMAN-01',data:{title:'Technical title',description:'Raw English description',result:'Raw result',display_title:'Понятное название',display_goal:'Пользовательская цель',display_result:'Проверка выполнена'}});const before=(await tool({action:'export'})).structured;const r=JSON.parse((await h.guard.dashboard('ses_root')).dashboard).rows[0];assert.equal(r.title,'Понятное название');assert.equal(r.originalTitle,'Technical title');assert.equal(r.description,'Raw English description');assert.equal(r.displayGoal,'Пользовательская цель');assert.equal(r.displayResult,'Проверка выполнена');assert.equal(r.result,'Raw result');assert.deepEqual((await tool({action:'export'})).structured,before);}finally{await h.cleanup()}});

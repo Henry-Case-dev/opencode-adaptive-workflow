@@ -1,5 +1,5 @@
 /**
- * OpenCode V2 continuation guard (v6.0.0). Opts in implicitly only through a real primary
+ * OpenCode V2 continuation guard (v7.3.0). Opts in implicitly only through a real primary
  * Orchestrator MODEL CONTEXT hook; NEVER parses user text or starts stale sessions.
  * Uses V2 session.execution.* lifecycle, not deprecated session.idle.
  */
@@ -8,12 +8,12 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { normalizePath, evaluateWork, sessionMatches, eventSessionId, eventReason,
-  safePermissionCount, fingerprint, assessAttempt, positiveInt, certifiedReadyQueueIds } from './core.mjs';
-import {createReporter,publishedReport,containsReport} from './report.mjs';
+  safePermissionCount, fingerprint, assessAttempt, positiveInt, certifiedReadyQueueIds, queueProgress } from './core.mjs';
+import {createDashboard,observeAssistantText,latestAssistantText,nativeDiagnostic,errorCategory} from './dashboard.mjs';
 import {createTelemetry} from './telemetry.mjs';
 import {readWorkflow,workflowAction} from './storage.mjs';
 
-const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Обработай готовые результаты и запусти все реально независимые доступные задачи нативными фоновыми subagent, не ожидая завершения остальных. Используй workflow_tasks для актуальной очереди, назначения и фиксации результата. Если установлен эксклюзивный фокус, назначай только допущенные задачи этого эпика и его необходимые зависимости. В обычном режиме приоритет определяет порядок назначения, а не глобальный барьер. Проверь границы записи и общие ресурсы; не запускай дубликаты. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем полный отчёт.';
+const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Обработай готовые результаты и запусти все реально независимые доступные задачи нативными фоновыми subagent, не ожидая завершения остальных. Используй workflow_tasks для актуальной очереди, назначения и фиксации результата. Если установлен эксклюзивный фокус, назначай только допущенные задачи этого эпика и его необходимые зависимости. В обычном режиме приоритет определяет порядок назначения, а не глобальный барьер. Проверь границы записи и общие ресурсы; не запускай дубликаты. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем кратко сообщи владельцу только значимые изменения или конкретный вопрос. Подробная очередь находится в GUI.';
 const defaults = Object.freeze({enabled:true,pollMs:20000,minIdleMs:60000,cooldownMs:90000,
   maxAttemptsWithoutProgress:2,maxIdleAgeHours:8,dryRun:false,sessionLeaseHours:36,agent:'Orchestrator',reportEnabled:true,livenessSilenceMinutes:30});
 const empty = () => ({version:4,armedSessionId:null,agent:null,armedUntil:0,
@@ -32,9 +32,15 @@ function bounded(promise,ms,label,controller){
   },ms)})]).finally(()=>clearTimeout(timer));
 }
 function eventType(e){return e?.type ?? e?.details?.type ?? ''}
+// Do not return old migration payloads on every mutation. Full task is explicit, never discarded.
+export function compactTaskResult(row){
+  const keys=['id','title','display_title','display_goal','display_result','status','priority','queue_position','parent_id','blocked_by','spec_ref','source_ref','maps','revision','assignment','blocker','result','delivery','execution_state','created_at','started_at','completed_at','cancellation_reason','scope_pending_children'];
+  const out={},omitted=[];for(const [k,v] of Object.entries(row??{})){if(k==='assignment'&&v&&typeof v==='object'){out[k]=Object.fromEntries(Object.entries(v).filter(([a,b])=>['token','child_session','role','worktree','write_scope','parent_session','root_session','scope','claimed_at','started_at'].includes(a)&&(a==='token'||JSON.stringify(b)?.length<=4000)));if(Object.keys(out[k]).length!==Object.keys(v).length)omitted.push(k);}else if(keys.includes(k)&&(['id','revision','status','priority','assignment','blocked_by','spec_ref','source_ref'].includes(k)||JSON.stringify(v)?.length<=4000))out[k]=v;else omitted.push(k);}
+  if(omitted.length)out.additional_fields={keys:omitted,access:'get with full:true'};return out;
+}
 
 export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setIntervalFn=setInterval,
-  clearIntervalFn=clearInterval,stateReader=readWorkflow}={}){
+  clearIntervalFn=clearInterval,stateReader=readWorkflow,onChange=()=>{}}={}){
   const repo=path.resolve(ctx.location?.directory ?? ctx.location?.project?.canonical ?? process.cwd());
   const stateKey=`guard/v4/${crypto.createHash('sha256').update(normalizePath(repo)).digest('hex').slice(0,20)}`;
   const logRoot=path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'.local','state'),'OpenCode','continuation-guard');
@@ -46,7 +52,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     await fs.appendFile(f,JSON.stringify({at:new Date().toISOString(),event,...extra})+'\n');
   }catch{}});
   let s=empty(),disposed=false,checking=false,ready=false;
-  let promptRegistration=null,contextRegistration=null,idleRegistration=null,reportRegistration=null,taskRegistration=null,timer=null;
+  let promptRegistration=null,contextRegistration=null,idleRegistration=null,taskRegistration=null,timer=null;
   let eventController=new AbortController();
   let automaticPromptInFlight=false;
   const runningChildren=new Set();
@@ -70,64 +76,28 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   let lastConfig=null;
   const repoHash=stateKey.slice(-12);
   const loadedAt=now();
+  const notify=()=>{try{Promise.resolve(onChange()).catch(()=>{});}catch{}};
   const logEvent=(event,detail={})=>log(event,{project:repoHash,...detail});
-  // Reporting state is ephemeral output, never a second queue or liveness proof.
-  let reportRoot=null,reportCandidate=null,reportModel=null,reportBoundary=null,reportEpoch=0,lastPublishedMessage=null,reportMissedRoot=null;
-  const telemetry=createTelemetry(now);
-  const reportTexts=new Map();
-  let reportVerifyInFlight=null;
-  const seenRootStarts=new Set();
-  const verifiedAgents=new Map();
-  function advanceReportBoundary(){reportEpoch++;reportBoundary=null;reportTexts.clear();}
-  const reportObserved=()=>Object.entries(s.childSessions??{}).filter(([,r])=>!r.waitConfirmed||!!r.diagnosis||(r.at??0)>=s.lastStartedAt).map(([id,r])=>({id,state:liveState(r),role:r.role??null,startedAt:r.startedAt??r.at??null}));
-  const reporter=createReporter(ctx,{repo,pluginDir,now,log:logEvent,getRoot:()=>reportCandidate,getModel:()=>reportModel,getBoundary:()=>reportEpoch,getObserved:reportObserved});
-  const reportInstruction=`REPORT CONTRACT: At EACH primary wait/status/release boundary, after dispatching safe work and updating the checkpoint, call workflow_report(${JSON.stringify({canonical_root:repo})}). It has no action parameter; workflow_intel is unrelated. Publish the entire returned Russian Markdown as the visible assistant reply, including metrics, all table rows, line breaks and receipt. A previous report (even identical revision) never satisfies a new wait. Do not write your own delta instead. If a report is already prepared in this execution and no engineering/state change followed, publish it now; do not call the tool repeatedly. If work changed, refresh once before waiting. A real missing tool/result permits a grounded manual fallback, not an engineering pause. No extra Reporter session or report-only commits.`;
+  // GUI is a read-only projection; no Reporter model, publication or repair loop.
+  const telemetry=createTelemetry(now), verifiedAgents=new Map(), systemSignatures=new Map();
+  const assistantTexts=new Map(), diagnostics=new Map(), toolRoutes=new Map();
+  const instanceID=crypto.randomUUID().slice(0,12);
+  const sessionLookups=new Map();
+  // Share only concurrent native identity reads; no persistent permission/session cache.
+  function toolSession(id){if(sessionLookups.has(id))return sessionLookups.get(id);const job=bounded(ctx.session.get({sessionID:id}),10000,'workflow-tool-session');sessionLookups.set(id,job);job.finally(()=>{if(sessionLookups.get(id)===job)sessionLookups.delete(id);}).catch(()=>{});return job;}
+  const reportObserved=()=>Object.entries(s.childSessions??{}).filter(([,r])=>!r.waitConfirmed||!!r.diagnosis||(r.at??0)>=s.lastStartedAt).map(([id,r])=>({id,state:liveState(r),role:r.role??null,startedAt:r.startedAt??r.at??null,activityAt:r.activityAt??null}));
+  const dashboardReader=createDashboard({repo,pluginDir,now,onChange:notify});
+  const reportInstruction=`REPORT CONTRACT: supersedes all historical full-report instructions. Never invoke a Reporter, workflow_report, or copy a canonical report/table into chat. Native GUI reads SQLite and native observations without inference. In the main conversation reply in natural Russian to the actual user request; on material work boundaries only give a short factual delta, including concrete outcomes, next action or a real question when relevant. Do not generate a message or model turn solely to update the dashboard. Persist concise Russian checkpoint facts (Production, Active feature, Active lanes, Last completed, Recent results, Next unlocks, Join barriers; only those actually known) in the existing checkpoint during ordinary engineering updates. On ordinary add/update/finish write short Russian display_title and display_goal (what will change for the user) and display_result (what actually changed, what remains unverified) when known; keep original title/spec/technical result/delivery intact. Write checkpoint prose in simple Russian: result, effect, next step and concrete reason for any wait. Do not copy English technical logs into user-facing fields. When claiming an existing task, data.display_title and data.display_goal may accompany the real claim if the facts are already known. These fields are optional, not engineering gates; do not make an extra model call or task mutation just to populate them. No automatic legacy rewriting or extra calls solely for presentation. Only when the owner explicitly requests readable legacy descriptions, use presentation with data.rows (id, current revision, Russian display fields) for unassigned tasks, preserve every engineering field, skip stale/assigned rows; do not reopen tasks or run a background translator. For authorized engineering initialize workflow once and use workflow_tasks dispatch view. Batch independent compatible reads using native execute when exposed; discover actual signatures, return each result/error, fallback directly for failed reads only. Never blindly replay a mutation or a partially successful batch. Do not initialize on read-only advice.`;
   function injectReportInstruction(event){
-    if(!Array.isArray(event.system)||!reportRegistration)return;
-    const pending=reportMissedRoot===event.sessionID?' Previous boundary lacked a confirmed publication; on this normal turn prepare and publish the current report before waiting, not the old report.':'';
-    const prepared=reporter.expected(event.sessionID,reportEpoch)?' A report is already prepared for this execution. Publish that complete result if no work has changed.':'';
-    const text=reportInstruction+pending+prepared+(String(event.agent||'').toLowerCase()===String(lastConfig?.agent||'Orchestrator').toLowerCase()?' For actual engineering (even ONE fix), call workflow_tasks action init once, then list; register actual tasks and claim before native background dispatch. Store checkpoint and results with workflow_tasks; never write old JSON or checkpoint files after migration. Pure read-only advice never initializes or activates a workflow. Respect exclusive focus returned by the tool. No project-size threshold.':'');
+    if(!Array.isArray(event.system))return;
     const index=event.system.findIndex(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'));
-    if(index>=0)event.system[index]={type:'text',text};else event.system.push({type:'text',text});
+    if(index>=0)event.system[index]={type:'text',text:reportInstruction};else event.system.push({type:'text',text:reportInstruction});
   }
-  async function verifyReportBoundary(id,{allowRepair=false}={}){
-    if(!reportRegistration||reportRoot!==id||disposed)return;
-    const epoch=reportEpoch;
-    if(reportBoundary===epoch)return;
-    while(reportVerifyInFlight?.epoch===epoch){await reportVerifyInFlight.promise;if(reportBoundary===epoch||!allowRepair)return;}
-    if(reportRoot!==id||reportEpoch!==epoch)return;
-    const valid=()=>!disposed&&reportRoot===id&&reportEpoch===epoch;
-    const job={epoch,promise:null};reportVerifyInFlight=job;
-    job.promise=(async()=>{
-      try{
-        const cfg=lastConfig??await config();if(!cfg.reportEnabled||cfg.dryRun||!valid())return;
-        const expected=reporter.expected(id,epoch);
-        let published=null;
-        // Authoritative final text events, grouped by message and ordinal.
-        // No tool, reasoning, synthetic or previous-epoch content accepted.
-        if(expected){
-          const latest=[...reportTexts.entries()].at(-1);
-          if(latest&&containsReport([...latest[1].entries()].sort((a,b)=>a[0]-b[0]).map(x=>x[1]).join('\n'),expected))published=latest[0];
-          if(!published&&typeof ctx.session.context==='function'){
-            try{const raw=await bounded(ctx.session.context({sessionID:id}),8000,'report-context');published=publishedReport(raw?.data??raw,expected,lastPublishedMessage);}catch{}
-          }
-        }
-        if(!valid())return;
-        if(published&&reporter.markPublished(id,epoch)){
-          reportBoundary=epoch;lastPublishedMessage=published;reportMissedRoot=null;await logEvent('report-published',{sessionId:id,boundary:epoch});return;
-        }
-        reportMissedRoot=id;
-        await logEvent('report-missing-or-unverified',{sessionId:id,boundary:epoch,prepared:!!expected});
-        if(allowRepair)reportBoundary=epoch;
-        // Observability must not create an extra model turn.
-        if(!allowRepair)return;
-        // V4: publishing is mandatory in normal turns, but report repair never
-        // starts a second model turn or competes with engineering recovery.
-        await logEvent('report-repair-skipped',{sessionId:id,boundary:epoch,reason:'next-normal-turn'});return;
-
-      }catch{await logEvent('report-boundary-unverified',{sessionId:id,boundary:epoch});}
-    })();
-    try{await job.promise;}finally{if(reportVerifyInFlight===job)reportVerifyInFlight=null;}
+  function rememberDiagnostic(id,d){
+    const prior=diagnostics.get(id)??{executeCalls:0,executeSuccess:0,executeFailures:0,retries:0,rateLimits:0,last:null};
+    for(const k of ['executeCalls','executeSuccess','executeFailures','retries','rateLimits'])prior[k]+=d[k]??0;
+    if(d.last)prior.last=d.last;
+    diagnostics.set(id,prior);while(diagnostics.size>512)diagnostics.delete(diagnostics.keys().next().value);
   }
   async function config(){
     const c=await readJson(path.join(pluginDir,'config.json'));
@@ -161,15 +131,13 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       const raw=await bounded(ctx.session.get({sessionID:id}),12000,'context-get');
       const info=raw?.data??raw;
       if(!sessionMatches(info,id,repo,coordinator?cfg.agent:String(event.agent||info?.agent||'')))return;
-      verifiedAgents.set(id,String(event.agent||info.agent||''));
-      if(reportRoot&&reportRoot!==id){reporter.reset();reportRoot=null;reportMissedRoot=null;advanceReportBoundary();lastPublishedMessage=null;}
-      reportModel=event.model??info.model??null;
-      // Read-only reporting does not require an armed execution or a full queue.
-      // A verified primary session is still mandatory; never report from a child.
-      reportCandidate=cfg.reportEnabled&&!cfg.dryRun?id:null;
-      if(reportCandidate===id){
-        if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
-        injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);
+      verifiedAgents.set(id,String(event.agent||info.agent||''));while(verifiedAgents.size>512)verifiedAgents.delete(verifiedAgents.keys().next().value);
+      if(cfg.reportEnabled&&!cfg.dryRun){
+        injectReportInstruction(event);
+        if(Array.isArray(event.system)){
+          const signature=crypto.createHash('sha256').update(JSON.stringify(event.system)).digest('hex');
+          if(systemSignatures.get(id)!==signature){const before=systemSignatures.get(id);systemSignatures.set(id,signature);while(systemSignatures.size>128)systemSignatures.delete(systemSignatures.keys().next().value);await logEvent('system-context-signature',{sessionId:id,changed:!!before,signature:signature.slice(0,16)});}
+        }
       }
       if(!cfg.enabled||!coordinator)return;
       const {decision,stamps,scope}=await eligibility();
@@ -195,15 +163,6 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       if(s.suspended && !s.pendingOwnerPrompt)return;
       const fresh=s.armedSessionId!==id;
       if(fresh){s=empty();runningChildren.clear();nativeIdleFor=null;}
-      if(Array.isArray(event.system)){
-        const readyCount=certifiedReadyQueueIds(scope).length;
-        const prefix='QUEUE DISPATCH:';
-        const existing=event.system.findIndex(p=>p?.type==='text'&&p.text?.startsWith(prefix));
-        if(existing>=0)event.system.splice(existing,1);
-        if(readyCount)event.system.push({type:'text',text:`${prefix} ${readyCount} registered task(s) have satisfied recorded prerequisites. Respect any exclusive focus; dispatch all actually independent admitted next stages with native background subagents before waiting. Check existing assignments, write/resource conflicts and permissions; registry readiness is not proof of independence. Multiple instances of a role are normal. Do not start a status-only worker or wait for an entire group.`});
-      }
-      if(reportRoot!==id){reporter.reset();reportRoot=id;advanceReportBoundary();lastPublishedMessage=null;}
-      if(cfg.reportEnabled&&!cfg.dryRun&&!event.system?.some?.(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'))){injectReportInstruction(event);void reporter.prewarm(id,reportEpoch);}
       // Retain terminal observations for this root: paginated inventory may
       // include old sessions forever. Removing them would turn every old
       // successful wait into a new completion notice.
@@ -222,7 +181,6 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(!id||id!==s.armedSessionId||automaticPromptInFlight)return;
     // Structural observation only: DO NOT read event.prompt.text.
     s.pendingOwnerPrompt=true;nativeIdleFor=null;
-    advanceReportBoundary();
     // A new external prompt supersedes any assumed idle continuation.
     s.lastSucceededAt=0;
     await save();
@@ -258,7 +216,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       if(state==='running'){children[id].startedAt=now();children[id].everPending=false;delete children[id].reconciledAt;delete children[id].jobStatus;delete children[id].jobAt;delete children[id].jobID;}
     }else children[id]=prev;
     if(typeof childRole==='string'&&/^(Builder|Reviewer|Architect|PM|DevOps|Memory|Arbiter)$/i.test(childRole))children[id].role=childRole;
-    if(state!==prev.state&&reportCandidate===s.armedSessionId&&lastConfig?.reportEnabled&&!lastConfig?.dryRun)void reporter.prewarm(reportCandidate,reportEpoch);
+    if(state!==prev.state)notify();
     if(state==='running')runningChildren.add(id);
     else if(['succeeded','failed','interrupted','missing'].includes(state))runningChildren.delete(id);
     await save();
@@ -289,29 +247,20 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     }
     const id=eventSessionId(event);
     if(!id)return;
-    const isObserved=id===reportRoot||id===s.armedSessionId||Object.hasOwn(s.childSessions??{},id);
+    const isPrimary=verifiedAgents.has(id)||id===s.armedSessionId;
+    const isObserved=isPrimary||Object.hasOwn(s.childSessions??{},id);
     if(isObserved){
-      const metric=telemetry.observe(type,id,event?.properties??event?.data??{});
-      if(metric)await logEvent('execution-telemetry',metric);
-    }
-    if(id===reportRoot&&type==='session.execution.started'){
-      const nativeID=typeof event.id==='string'?event.id:null;
-      if(!nativeID||!seenRootStarts.has(nativeID)){
-        if(nativeID){seenRootStarts.add(nativeID);while(seenRootStarts.size>256)seenRootStarts.delete(seenRootStarts.values().next().value);}
-        advanceReportBoundary();
-      }
-    }
-    if(id===reportRoot&&type==='session.text.ended'){
       const p=event?.properties??event?.data??{};
-      if(typeof p.assistantMessageID==='string'&&Number.isSafeInteger(p.ordinal)&&typeof p.text==='string'){
-        let parts=reportTexts.get(p.assistantMessageID);if(!parts){parts=new Map();reportTexts.set(p.assistantMessageID,parts);}
-        parts.set(p.ordinal,p.text); // replace replayed ordinal, never concatenate a duplicate
-        // Only latest messages are needed; do not store entire conversation.
-        while(reportTexts.size>8)reportTexts.delete(reportTexts.keys().next().value);
-      }
+      const metric=telemetry.observe(type,id,p);
+      if(type==='session.usage.updated'||metric)notify();
+      if(metric)await logEvent('execution-telemetry',metric);
+      const diagnostic=nativeDiagnostic(type,p,now(),toolRoutes,id);
+      if(diagnostic){rememberDiagnostic(id,diagnostic);if(diagnostic.last)await logEvent('native-tool-provider-diagnostic',{sessionId:id,...diagnostic.last});notify();}
     }
-    if(id===reportRoot&&type==='session.execution.succeeded')void verifyReportBoundary(id);
-    if(id===reportRoot&&['session.execution.interrupted','session.execution.failed','session.error','session.deleted'].includes(type)){reporter.reset();reportRoot=null;reportCandidate=null;reportMissedRoot=null;advanceReportBoundary();telemetry.reset();}
+    if(isPrimary&&type==='session.text.ended'){
+      if(observeAssistantText(assistantTexts,id,event?.properties??event?.data??{},now()))notify();
+    }
+    if(type==='session.deleted'){assistantTexts.delete(id);diagnostics.delete(id);verifiedAgents.delete(id);telemetry.forget(id);}
     if(!s.armedSessionId)return;
     if(id!==s.armedSessionId){
       activity(id,type);
@@ -341,7 +290,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   // Unknown job identifiers must not silently become 'no children'.
   async function onNativeIdle(event){
     if(disposed)return;
-    if(event?.sessionID!==s.armedSessionId){if(event?.sessionID===reportRoot)await verifyReportBoundary(reportRoot,{allowRepair:true});return;}
+    if(event?.sessionID!==s.armedSessionId)return;
     if(!Array.isArray(event.background))return;
     nativeIdleFor={root:event.sessionID,started:s.lastStartedAt,children:new Set()};
     let complete=true;
@@ -360,8 +309,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     s.childCoverage=complete;
     s.childCoverageReason=complete?'native-idle-background':'unidentified-native-background';
     await save();
-    if(lastConfig?.reportEnabled&&!lastConfig?.dryRun)void reporter.prewarm(event.sessionID,reportEpoch);
-    await verifyReportBoundary(event.sessionID,{allowRepair:true});
+    
   }
   // Optional inventory is useful on hosts exposing session.list, but that API
   // is NOT required by the current V2 Promise Plugin domain. For hosts without
@@ -452,7 +400,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         }
       }
     }
-    if(changed){await save();if(reportCandidate===rootID&&lastConfig?.reportEnabled&&!lastConfig?.dryRun)void reporter.prewarm(rootID,reportEpoch);}
+    if(changed){await save();notify();}
     if(!currentSnapshot())return {ok:false,reason:'child-probe-superseded'};
     if(rosterUnverified)return {ok:false,reason:'child-roster-unverified',childID:pending[0],pending,signals};
     if(pending.length)return {ok:false,reason:'child-still-running-or-unknown',childID:pending[0],pending,signals};
@@ -507,7 +455,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     const requestID=`msg_${crypto.createHash('sha256').update('liveness:'+keys.join(':')).digest('hex').slice(0,24)}`;
     const details=[...current.map(x=>`${x.id}: ${x.kind}${typeof x.r.jobID==='string'?` (native job ${x.r.jobID})`:''}`),...(readyNotice?[`В очереди есть независимые готовые записи (${readyIds.length}); просмотри очередь и назначь все безопасные независимые задачи, не ограничиваясь одной. Проверь реальные границы записи и разрешения. Не считай готовность по зависимостям доказательством отсутствия конфликтов.`]:[])].join('; ');
     try{
-      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка состояния исполнителей (не поручение владельца): ${details}. Проверь нативное состояние сессии/фонового задания, последний результат и существующий Assignment. result-ready означает только завершение/покой исполнения, не VERIFIED и не подтверждение доставки. terminal-unreconciled — зафиксировано завершение хода или фонового задания, но wait не подтверждает покой; возможны фоновые инструменты. silence-unverified — нет наблюдаемой активности, это не доказательство зависания. Не отменяй по времени, не запускай дубликаты, не удаляй worktree. Если результат уже есть, используй его и обычное ревью. Если доказано, что конкретное фоновое задание осиротело и больше не выполняет никаких действий, используй только реально доступный нативный job API для закрытия; иначе сохрани Assignment и явно сообщи причину. Запусти нативными фоновыми subagent все готовые независимые задачи, которые можно безопасно выполнять сейчас; не жди общего завершения группы. Изолируй рабочие копии и общие ресурсы, соблюдай разрешения. Приоритет — порядок назначения, не глобальная блокировка. Не запускай дубликаты. Не жди неизвестного исполнителя, если независимая работа безопасна. Опубликуй обычный полный отчёт.`}),10000,'liveness-synthetic');
+      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка состояния исполнителей (не поручение владельца): ${details}. Проверь нативное состояние сессии/фонового задания, последний результат и существующий Assignment. result-ready означает только завершение/покой исполнения, не VERIFIED и не подтверждение доставки. terminal-unreconciled — зафиксировано завершение хода или фонового задания, но wait не подтверждает покой; возможны фоновые инструменты. silence-unverified — нет наблюдаемой активности, это не доказательство зависания. Не отменяй по времени, не запускай дубликаты, не удаляй worktree. Если результат уже есть, используй его и обычное ревью. Если доказано, что конкретное фоновое задание осиротело и больше не выполняет никаких действий, используй только реально доступный нативный job API для закрытия; иначе сохрани Assignment и явно сообщи причину. Запусти нативными фоновыми subagent все готовые независимые задачи, которые можно безопасно выполнять сейчас; не жди общего завершения группы. Изолируй рабочие копии и общие ресурсы, соблюдай разрешения. Приоритет — порядок назначения, не глобальная блокировка. Не запускай дубликаты. Не жди неизвестного исполнителя, если независимая работа безопасна. Не публикуй служебный отчёт и не повторяй таблицу. Сообщи владельцу только существенный новый результат или конкретный вопрос, если они есть. При обычном изменении задачи сохрани краткий русский результат и фактические доказательства.`}),10000,'liveness-synthetic');
       if(valid()){s.lastAttemptForEnd=ended;await save();}
       await logEvent('child-liveness-notice-admitted',{sessionId:id,children:current.map(x=>x.id),readyCandidates:readyNotice?readyIds.length:0,stale});
     }catch(e){await logEvent('child-liveness-notice-unconfirmed',{sessionId:id,message:safeError(e)});}
@@ -631,13 +579,14 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     }
     if(typeof ctx.tool?.transform==='function'){
       try{taskRegistration=await ctx.tool.transform(editor=>editor.add({
-        name:'workflow_tasks',description:'Canonical SQLite workflow. init imports existing plans once, diagnose checks built-in driver, list returns queue/admitted stages, get returns one row, add registers actual task, update uses current revision, claim reserves eligible task before native subagent, bind records returned child, finish records actual result/next status with token, adopt recovers an existing child, checkpoint updates compact report facts, intake records owner amendment, focus sets/clears exclusive owner-directed epic (reason required), export returns consistent snapshot, integrity checks DB. No raw SQL or legacy file writes. Read operations do not activate a workflow.',
-        input:{type:'object',properties:{action:{type:'string',enum:['diagnose','init','list','get','add','update','claim','bind','finish','adopt','checkpoint','intake','focus','export','integrity']},canonical_root:{type:'string'},id:{type:['string','null']},revision:{type:'integer'},data:{type:'object',additionalProperties:true},role:{type:'string',enum:['Builder','Reviewer','DevOps']},token:{type:'string'},child_session:{type:'string'},worktree:{type:'string'},write_scope:{type:'string'},reason:{type:'string'},checkpoint:{type:'string'}},required:['action','canonical_root'],additionalProperties:false},options:{codemode:true},
+        name:'workflow_tasks',description:'Canonical SQLite workflow. init imports existing plans once, diagnose checks built-in driver, dispatch returns compact ready/active rows; list full queue on demand, get returns concise current task details; full:true retrieves original fields, recover safely releases a proven failed/interrupted attempt with no usable result only, add registers actual task, update uses current revision, claim reserves eligible task before native subagent (optional data.display_title/display_goal for known user-facing goal), bind records returned child, finish records actual result/next status with token, adopt recovers an existing child, checkpoint updates compact report facts, intake records owner amendment, focus sets/clears exclusive owner-directed epic (reason required), export returns consistent snapshot, integrity checks DB. presentation is an explicit owner-requested one-time display-only batch: data.rows entries {id,revision,display_title?,display_goal?,display_result?}; assigned/stale rows are skipped, no engineering changes. No raw SQL or legacy file writes. Read operations do not activate a workflow.',
+        input:{type:'object',properties:{action:{type:'string',enum:['diagnose','init','list','get','dispatch','recover','add','update','claim','bind','finish','adopt','checkpoint','intake','focus','export','integrity','presentation']},canonical_root:{type:'string'},id:{type:['string','null']},revision:{type:'integer'},data:{type:'object',additionalProperties:true},role:{type:'string',enum:['Builder','Reviewer','DevOps']},token:{type:'string'},child_session:{type:'string'},worktree:{type:'string'},write_scope:{type:'string'},reason:{type:'string'},checkpoint:{type:'string'},full:{type:'boolean'}},required:['action','canonical_root'],additionalProperties:false},options:{codemode:true},
         execute:async(input,toolContext)=>{
+          let phase='preflight';try{
           if(typeof input.canonical_root!=='string'||!path.isAbsolute(input.canonical_root)||normalizePath(path.resolve(input.canonical_root))!==normalizePath(repo))throw Error('Canonical planning root differs from this plugin location');
-          const current=await config();if(disposed||current.dryRun)throw Error('Workflow storage unavailable (disposed or dry-run)');
-          const sid=toolContext.sessionID;const raw=await bounded(ctx.session.get({sessionID:sid}),10000,'workflow-tool-session');const info=raw?.data??raw;
-          const readOnly=['diagnose','list','get','export','integrity'].includes(input.action);
+          const current=await config();if(disposed){await logEvent('workflow-tool-stale-instance',{sessionId:toolContext.sessionID,instanceID,action:input.action});throw Error('WORKFLOW_TOOL_STALE: disposed tool instance; no transaction started. Refresh native tool registration; do not blindly retry mutations.');}if(current.dryRun)throw Error('WORKFLOW_DRY_RUN: no transaction started.');
+          const sid=toolContext.sessionID;const raw=await toolSession(sid);const info=raw?.data??raw;
+          const readOnly=['diagnose','list','get','dispatch','export','integrity'].includes(input.action);
           if(!info||!sessionMatches(info,sid,repo,String(info.agent||'')))throw Error('workflow_tasks requires verified primary session in canonical project');
           if(!readOnly&&String(info.agent||verifiedAgents.get(sid)||'').toLowerCase()!==current.agent.toLowerCase())throw Error('Only the configured Orchestrator can mutate workflow state');
           if(['adopt','bind'].includes(input.action)){
@@ -648,27 +597,24 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
             const parentRaw=await bounded(ctx.session.get({sessionID:child.parentID}),10000,'workflow-child-parent');const parent=parentRaw?.data??parentRaw;
             if(!sessionMatches(parent,child.parentID,repo,current.agent))throw Error('Child does not belong to a verified coordinator of this project');
           }
-          const result=await workflowAction(repo,input,{sessionID:sid});return {content:[{type:'text',text:JSON.stringify(result,null,2)}]};
+          let recovery=null;
+          if(input.action==='recover'){
+            const old=await workflowAction(repo,{action:'get',id:input.id,full:true});
+            if(!old.assignment?.child_session)throw Error('Unbound reservation: inspect actual dispatch and use bind or finish with verified failed launch; never guess');
+            const cid=old.assignment.child_session, observed=s.childSessions?.[cid];
+            if(!observed||!['failed','interrupted'].includes(observed.state))throw Error('Recovery requires observed failed/interrupted child; inspect native result and use finish if available. Unknown is not failure.');
+            const ac=new AbortController();await bounded(ctx.session.wait({sessionID:cid},{signal:ac.signal}),1800,'recovery-wait',ac);
+            if(s.childSessions?.[cid]!==observed||!['failed','interrupted'].includes(observed.state)||runningChildren.has(cid))throw Error('Child state changed; do not reassign');
+            recovery={child:cid,revision:old.revision,token:old.assignment.token};
+          }
+          if(disposed){await logEvent('workflow-tool-stale-instance',{sessionId:sid,instanceID,action:input.action});throw Error('WORKFLOW_TOOL_STALE: tool instance disposed before transaction; refresh native tool registration.');}
+          phase='storage';const rawResult=await workflowAction(repo,input,{sessionID:sid,recovery});phase='response';if(!readOnly)notify();
+          const result=input.full||!['get','add','update','claim','bind','finish','adopt','recover'].includes(input.action)?rawResult:compactTaskResult(rawResult);
+          return {structured:result,content:[{type:'text',text:JSON.stringify(result)}]};
+          }catch(e){const category=errorCategory({error:e});const detail={at:now(),event:'workflow_tasks.error',tool:'workflow_tasks',category,action:input.action,phase,instanceID};rememberDiagnostic(toolContext.sessionID,{last:detail});await logEvent('workflow-tool-error',{sessionId:toolContext.sessionID,...detail});notify();throw e;}
         }
       }));}catch(e){await logEvent('workflow-task-tool-unavailable',{message:safeError(e)});}
     }
-    if(cfg.reportEnabled&&typeof ctx.tool?.transform==='function'){
-      try{reportRegistration=await ctx.tool.transform(editor=>editor.add({
-        name:'workflow_report',description:'Read-only one-shot Reporter. Use after engineering dispatch and checkpoint, before every primary status/wait/release. Returns complete current Russian text immediately without waiting for model translation; publish the entire result as the only visible status reply, preserving every line break, metric and Markdown table row including receipt, at EVERY boundary, even for same revision. No separate Reporter session.',
-        input:{type:'object',properties:{canonical_root:{type:'string',description:'Verified absolute canonical planning root, not a release/worker checkout'}},required:['canonical_root'],additionalProperties:false},options:{codemode:true},
-        execute:async(input,toolContext)=>{
-          if(typeof input.canonical_root!=='string'||!path.isAbsolute(input.canonical_root)||normalizePath(path.resolve(input.canonical_root))!==normalizePath(repo))throw Error('Canonical planning root differs from this session location; use the explicit verified canonical plan for a degraded/manual report, do not certify this checkout.');
-          const cfg=await config();if(disposed||!cfg.reportEnabled||cfg.dryRun)throw Error('Reporter unavailable (disabled or dry-run)');
-          if(toolContext.sessionID!==reportCandidate||toolContext.sessionID!==reportRoot){
-            const sid=toolContext.sessionID,raw=await bounded(ctx.session.get({sessionID:sid}),10000,'report-primary-get'),info=raw?.data??raw;
-            if(!info||!sessionMatches(info,sid,repo,String(info.agent||'')))throw Error('Reporter requires a verified primary session in the canonical project');
-            reporter.reset();reportRoot=sid;reportCandidate=sid;reportModel=info.model??null;advanceReportBoundary();lastPublishedMessage=null;
-          }
-          const text=await reporter.generate(toolContext.sessionID,toolContext.signal,reportEpoch);
-          return {content:[{type:'text',text}]};
-        }
-      }));}catch(e){await logEvent('report-tool-unavailable',{message:safeError(e)});}
-    }else if(cfg.reportEnabled){await logEvent('report-tool-unavailable',{message:'Host does not expose tool.transform'});}
     contextRegistration=await ctx.session.hook('context',modelContext);
     promptRegistration=await ctx.session.hook('prompt',promptAdmission);
     try{idleRegistration=await ctx.session.hook('experimental.idle',onNativeIdle)}
@@ -702,14 +648,29 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       }
     })();
     if(cfg.enabled)timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
-    await logEvent('plugin-loaded',{version:'6.0.0',continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:!!reportRegistration,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
+    await logEvent('plugin-loaded',{version:'7.3.0',instanceID,continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:false,reporterModelEnabled:false,dashboardEnabled:cfg.reportEnabled,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
     return async()=>{
       disposed=true;ready=false;
       if(timer!==null)clearIntervalFn(timer);
       eventController.abort();
-      await promptRegistration?.dispose?.();await contextRegistration?.dispose?.();
-      await idleRegistration?.dispose?.();await reportRegistration?.dispose?.();await taskRegistration?.dispose?.();reporter.reset();telemetry.reset();
+      dashboardReader.dispose();
+      await logEvent('plugin-disposing',{instanceID});
+      // Remove tool immediately instead of waiting for unrelated hooks; stale callbacks still fail closed.
+      await Promise.allSettled([taskRegistration,promptRegistration,contextRegistration,idleRegistration].map(r=>Promise.resolve().then(()=>r?.dispose?.())));
+      assistantTexts.clear();diagnostics.clear();toolRoutes.clear();sessionLookups.clear();telemetry.reset();
     };
   }
-  return {init,check,onEvent,modelContext,promptAdmission,getState:()=>({...s})};
+  async function dashboard(id){
+    if(disposed||!(await config()).reportEnabled)throw Error('Dashboard unavailable');
+    const raw=await bounded(ctx.session.get({sessionID:id}),10000,'dashboard-session');const info=raw?.data??raw;
+    const loc=info?.directory??info?.location?.directory;
+    if(!loc||!sessionMatches(info,id,repo,String(info.agent||'')))throw Error('Dashboard requires verified primary session in its canonical project');
+    // Context is read at most once per session on first panel access if native text has not yet arrived.
+    // It is local native history, never a new model request. Ignore tool/reasoning content.
+    verifiedAgents.set(id,String(info.agent??''));
+    const answer=await latestAssistantText(assistantTexts,id,ctx,now,bounded,{background:true,onChange:notify});
+    const usage=telemetry.usage(id);
+    return dashboardReader.snapshot({sessionID:id,observed:id===s.armedSessionId?reportObserved():[],answer,usage,diagnostics:diagnostics.get(id)??null,childDiagnostics:id===s.armedSessionId?reportObserved().map(r=>({id:r.id,...diagnostics.get(r.id)})):[]});
+  }
+  return {init,check,onEvent,modelContext,promptAdmission,dashboard,getState:()=>({...s})};
 }

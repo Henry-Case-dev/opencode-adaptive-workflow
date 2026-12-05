@@ -5,30 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {statLine,clock,reportFacts,renderReport,publishedReport,createReporter,readReportState,sourcePrefixes,parseProse,containsReport} from '../report.mjs';
+import {statLine,clock,reportFacts,renderReport,publishedReport,readReportState,sourcePrefixes,parseProse,containsReport} from '../report.mjs';
+import {queueProgress} from '../core.mjs';
 import {createTelemetry} from '../telemetry.mjs';
 const scope={schema:'openworkflow-progress-scope-v1',tasks:[{id:'b',title:'Проверка',status:'WAITING_EXTERNAL',queue_position:2,blocked_by:['a']},{id:'a',title:'Время',status:'BUILDING',queue_position:1},{id:'c',title:'Готово',status:'VERIFIED'},{id:'d',status:'PENDING'}]};
 const progress={measurable:true,requirements_measurable:true,queue_registration_complete:false,tasks:{done:1,total:4},slices:{done:1,total:4},requirements:{done:17,total:27}};
 const prose={production:'Не подтверждено.',completed:'Проверено.',active:'Разработка.',next:'Проверка.',blockers:'Есть зависимости.',human:'Нет запроса.',titles:{a:'Время',b:'Проверка',d:'Неизвестная задача'}};
 test('exact progress, unknown ratios and local offset',()=>{assert.match(statLine({done:17,total:27},true),/62\.9|63\.0/);assert.match(statLine({done:17,total:27},true),/\[#{12}-{8}\]/);assert.match(statLine({done:28,total:27},true),/неизвестно/);assert.match(clock(),/UTC[+-]\d\d:\d\d$/)});
-test('full open queue, order, dependencies, no invented progress',()=>{const facts=reportFacts({scope,workflow:'Human gate: none'},progress);assert.deepEqual(facts.tasks.map(x=>x.id),['a','b','d']);const text=renderReport(facts,prose,Date.now(),'abc');assert.match(text,/Полная очередь \(3\)/);assert.match(text,/зависит от: Время/);assert.match(text,/Без позиции/);assert.match(text,/Порядок очереди не полностью подтверждён/);assert.match(reportFacts({scope,workflow:''},{measurable:false}).progress.requirements,/неизвестно/)});
+test('full open queue, order, dependencies, no invented progress',()=>{const facts=reportFacts({scope,workflow:'Human gate: none'},progress);assert.deepEqual(facts.tasks.map(x=>x.id),['a','b','d']);const text=renderReport(facts,prose,Date.now(),'abc');assert.match(text,/Оставшаяся очередь \(3\)/);assert.match(text,/зависит от: Время/);assert.match(text,/Без позиции/);assert.match(text,/Порядок очереди не полностью подтверждён/);assert.match(reportFacts({scope,workflow:''},{measurable:false}).progress.requirements,/неизвестно/)});
 test('only actual newest assistant publication counts',()=>{const msg={type:'assistant',id:'new',content:{type:'text',text:'FULL REPORT'}};assert.equal(publishedReport([msg],'FULL REPORT'),'new');assert.ok(!publishedReport([msg],'FULL REPORT','new'));assert.ok(!publishedReport([{...msg,type:'tool'}],'FULL REPORT'));assert.ok(!publishedReport([msg,{...msg,id:'later',content:{type:'text',text:'other'}}],'FULL REPORT'))});
-test('background model never blocks reports, fresh boundary receipt, title reuse, observed revision, root isolation',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-test-'));try{
- await fs.mkdir(path.join(repo,'plans'));await fs.writeFile(path.join(repo,'plans','progress_scope.json'),JSON.stringify(scope));await fs.writeFile(path.join(repo,'plans','workflow_state.md'),'Human gate: none');
- let n=0,release,started,observed=[],root='root',time=1000;const model={providerID:'p',id:'m'};const logs=[];const inputs=[];
- const ctx={experimental:{generate:{text:async(input)=>{n++;inputs.push(input);await new Promise(r=>{release=r;started?.()});return {text:JSON.stringify(prose)}}}}};
- const pluginDir=path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url)));
- const r=createReporter(ctx,{repo,pluginDir,getRoot:()=>root,getModel:()=>model,getObserved:()=>observed,now:()=>time,progressFn:async()=>progress,log:async(e,p)=>logs.push([e,p])});
- const began=new Promise(r=>started=r);await r.prewarm(root);await began;
- const a=await r.generate(root,undefined,1);assert.match(a,/описание обновляется/);assert.equal(n,1);assert.equal(r.expected(root,1),a);assert.equal(await r.generate(root,undefined,1),a);
- release();await new Promise(r=>setImmediate(r));
- const b=await r.generate(root,undefined,1);assert.match(b,/отдельная генерация модели/);assert.notEqual(a,b);assert.equal(n,1);
- assert.equal(r.markPublished(root,1),true);time+=60000;const c=await r.generate(root,undefined,2);assert.notEqual(c,b);assert.notEqual(c.match(/Публикация: (.*)/)[1],b.match(/Публикация: (.*)/)[1]);assert.equal(r.expected(root,1),null);
- observed=[{id:'child',state:'running'}];const d=await r.generate(root,undefined,3);assert.match(d,/Запущено агентов: 1/);assert.notEqual(c.match(/Ревизия отчёта: (.*)/)[1],d.match(/Ревизия отчёта: (.*)/)[1]);
- await assert.rejects(r.generate('other'));r.reset();root='other';assert.equal(r.expected('root',3),null);release?.();await new Promise(r=>setImmediate(r));assert.equal(r.expected('other',3),null);
- }finally{await fs.rm(repo,{recursive:true,force:true})}
-});
 test('pending input shows registered-only counts without pretending scope is complete',()=>{
  const state={scope:{...scope,owner_inputs:[{id:'pending-amendment',kind:'correction',reconciled:false,target_task_ids:['a']}]},workflow:''};
  const facts=reportFacts(state,{measurable:false,registered_scope_progress:{tasks:{done:1,total:4},requirements:{done:17,total:27},slices:{done:1,total:4}},reason:'pending'});
@@ -41,46 +26,10 @@ test('telemetry marks gaps and separates observed durations',()=>{let now=0;cons
 
 test('native assistantMessageID and stream boundary are measured; missing steps are unknown',()=>{let now=0;const t=createTelemetry(()=>now);t.observe('session.execution.started','a');now=10;t.observe('session.step.started','a',{assistantMessageID:'msg_a'});now=15;t.observe('session.step.first-token','a',{assistantMessageID:'msg_a'});now=20;t.observe('session.step.streamed','a',{assistantMessageID:'msg_a'});now=30;t.observe('session.step.ended','a',{assistantMessageID:'msg_a'});t.observe('session.step.ended','a',{assistantMessageID:'msg_a'});now=40;const r=t.observe('session.execution.succeeded','a');assert.equal(r.steps,1);assert.equal(r.modelStepMs,20);assert.equal(r.providerStreamMs,10);assert.equal(r.meanFirstTokenMs,5);t.observe('session.execution.started','b');assert.equal(t.observe('session.execution.succeeded','b').modelStepMs,null);});
 
-test('moving snapshots retry once and never report stale numbers; unreadable scope is not empty queue',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-drift-'));try{
-  await fs.mkdir(path.join(repo,'plans'));const wf=path.join(repo,'plans','workflow_state.md');const sc=path.join(repo,'plans','progress_scope.json');await fs.writeFile(sc,JSON.stringify(scope));await fs.writeFile(wf,'Human gate: none');let calls=0;
-  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',progressFn:async()=>{await fs.writeFile(wf,`Human gate: none\nTask: drift-${++calls}`);return progress;}});
-  const a=await r.generate('root',undefined,1);assert.equal(calls,2);assert.match(a,/Состояние изменилось во время подсчёта/);assert.match(a,/Требования: \[\?{20}\]/);
-  await fs.writeFile(sc,'{broken');const b=await r.generate('root',undefined,2);assert.match(b,/Полная очередь:\*\* не подтверждена/);assert.doesNotMatch(b,/Нет незакрытых записей/);r.reset();
- }finally{await fs.rm(repo,{recursive:true,force:true})}
-});
-test('concurrent same-boundary report reads coalesce; stale boundary cannot overwrite new report',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-boundary-'));try{
-  await fs.mkdir(path.join(repo,'plans'));await fs.writeFile(path.join(repo,'plans','progress_scope.json'),JSON.stringify(scope));await fs.writeFile(path.join(repo,'plans','workflow_state.md'),'Human gate: none');let boundary=1,release,started,calls=0;
-  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',getBoundary:()=>boundary,progressFn:async()=>{if(++calls===1)await new Promise(r=>{release=r;started()});return progress;}});
-  const began=new Promise(r=>started=r);const a=r.generate('root',undefined,1);const b=r.generate('root',undefined,1);const old=Promise.allSettled([a,b]);await began;boundary=2;const current=await r.generate('root',undefined,2);release();const result=await old;assert.ok(result.every(x=>x.status==='rejected'));assert.equal(calls,2);assert.equal(r.expected('root',2),current);r.reset();
- }finally{await fs.rm(repo,{recursive:true,force:true})}
-});
-
 test('partial JSON accepts valid sections independently, including no titles',()=>{
  const p=parseProse('```json\n{"active":"Проверяется работа памяти.","next":null,"production":"verified_deployed checkout_sha=abcdef123456 DDL 0"}\n```',['active','next','production']);
  assert.equal(p.active,'Проверяется работа памяти.');assert.equal(p.next,undefined);assert.equal(p.production,undefined);assert.equal(Object.keys(p.titles).length,0);
  assert.throws(()=>parseProse('not JSON'),/invalid-json/);
-});
-test('degraded snapshot from real screenshot-style checkpoint never dumps raw evidence and preserves queue gaps',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-readable-'));try{
- await fs.mkdir(path.join(repo,'plans'));await fs.writeFile(path.join(repo,'plans','progress_scope.json'),JSON.stringify({...scope,tasks:[{id:'clock',title:'Понимание времени',status:'REVIEW',queue_position:3},{id:'emb',status:'BUILDING',queue_position:47,source_note:'owner corrective; SIMPL-01..07 VERIFIED; MODEL-SWAP-01 pending; checkout_sha=abcdef123456'}]}));
- await fs.writeFile(path.join(repo,'plans','workflow_state.md'),`Production: 2.58.241 @ 3f42cfdd1 (branch release/embed-simplify-2.58.241); healthz verified_deployed (checkout_sha=abcdef123456), PG digests unchanged, NRestarts 0, DDL 0\nLast completed: code-only rollback 2.58.240\nActive feature: owner corrective — MODEL-SWAP-01..05 PENDING + QRNG IBM P5B\nNext execution: awaiting_children\nNext unlocks: M5B/3 REVIEW -> code-only 2.58.238\nHuman gate: none`);
- const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',progressFn:async()=>progress});
- const t=await r.generate('root',undefined,1);assert.match(t,/на сервере версия 2\.58\.241/);assert.doesNotMatch(t,/checkout_sha|verified_deployed|PG digests|NRestarts|MODEL-SWAP|M5B\/3|rollback|2\.58\.240/);assert.match(t,/\n- Этапы:/);assert.match(t,/\n\n\*\*Сейчас в работе\*\*/);assert.match(t,/Полная очередь \(2\)/);assert.match(t,/\| 3 \| ID: \*\*clock\*\* — Понимание времени \|/);assert.match(t,/\| 47 \| ID: \*\*emb\*\* — Название уточняется \|/);assert.match(t,/После получения результатов агентов/);r.reset();
- }finally{await fs.rm(repo,{recursive:true,force:true})}
-});
-test('one bad field cannot discard valid translation; repeat failures for unchanged fields stop after next real boundary',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-partial-'));try{
- await fs.mkdir(path.join(repo,'plans'));await fs.writeFile(path.join(repo,'plans','progress_scope.json'),JSON.stringify(scope));await fs.writeFile(path.join(repo,'plans','workflow_state.md'),'Human gate: none\nActive feature: phase one');
- let calls=0;const requests=[],logs=[];let waitResult;
- const ctx={experimental:{generate:{text:async({prompt})=>{calls++;requests.push(prompt);return {text:JSON.stringify({active:'Проверяется работа памяти.',titles:{d:'Другая задача'}})}}}}};
- const r=createReporter(ctx,{repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',getModel:()=>({providerID:'p',id:'m'}),progressFn:async()=>progress,log:async(e,p)=>{logs.push([e,p]);if(e==='reporter-model-partial'||e==='report-degraded')waitResult?.();}});
- const launch=async b=>{let done=new Promise(resolve=>waitResult=resolve);await r.prewarm('root',b);await done;await new Promise(r=>setImmediate(r));};
- await launch(1);const a=await r.generate('root',undefined,1);assert.match(a,/Проверяется работа памяти/);assert.match(a,/Другая задача/);assert.equal(calls,1);assert.ok(logs.some(([e,p])=>e==='reporter-model-partial'&&p.acceptedSections===1));
- await launch(2);assert.equal(calls,2);const b=await r.generate('root',undefined,3);assert.match(b,/Проверяется работа памяти/);assert.equal(calls,2);assert.notEqual(a.match(/Публикация: (.*)/)[1],b.match(/Публикация: (.*)/)[1]);
- assert.doesNotMatch(requests[1].split('JSON data only').at(-1),/"active":\{/);r.reset();
- }finally{await fs.rm(repo,{recursive:true,force:true})}
 });
 test('flattened Markdown and omitted queue rows must both fail publication',()=>{
  const expected='**Отчёт**\n\nПоручения: 1/2\n\n- №1 Проверка\n- №2 Память\n\nПубликация: receipt';
@@ -108,7 +57,7 @@ test('42 open tasks retain separate table rows, positions, priority and lookup I
  const tasks=Array.from({length:42},(_,i)=>({id:'internal-task-'+i,title:'Задача разработки '+(i+1),queue_position:i+1+(i>=3?2:0),priority:i%2===0?0:'p3',status:i===0?'REVIEW':'PENDING'}));
  const f=reportFacts({scope:{schema:scope.schema,tasks},workflow:'Human gate: none'},progress);
  const t=renderReport(f,{degraded:true},Date.now(),'revision')+'\n\nПубликация: receipt';
- assert.match(t,/Полная очередь \(42\)/);assert.equal((t.match(/^\| \d+ \|/gm)||[]).length,42);assert.match(t,/\| 6 \| ID: \*\*internal-task-3\*\* — Задача разработки 4 \| P3 \| в очереди \|/);assert.match(t,/\| P0 \|/);assert.equal((t.match(/ID: \*\*internal-task-/g)||[]).length,42);assert.match(t,/- Поручения:[^\n]+\n- Этапы:[^\n]+\n- Требования:/);
+ assert.match(t,/Оставшаяся очередь \(42\)/);assert.equal((t.match(/^\| \d+ \|/gm)||[]).length,42);assert.match(t,/\| 6 \| ID: \*\*internal-task-3\*\* — Задача разработки 4 \| P3 \| в очереди \|/);assert.match(t,/\| P0 \|/);assert.equal((t.match(/ID: \*\*internal-task-/g)||[]).length,42);assert.match(t,/- Поручения:[^\n]+\n- Этапы:[^\n]+\n- Требования:/);
  assert.ok(!containsReport(t.replace(/\n(?=\| \d+ \|)/g,' '),t));assert.ok(!containsReport(t.replace(/\n\n/g,'\n'),t));assert.ok(!containsReport(t.replace(/^\| 6 \|[^\n]*\n/m,''),t));assert.ok(containsReport(t.replace(/\n/g,'\r\n'),t));
 });
 
@@ -153,10 +102,10 @@ test('finite delivery separates external proof, legacy closed reconciliation and
  const t=renderReport(facts,{degraded:true});
  assert.match(t,/Инженерно завершено[^\n]*2\/7/);
  const [queue,external]=t.split('**Доставлено, ожидаются обязательные внешние доказательства');
- assert.match(queue,/Полная очередь \(3\)/);assert.doesNotMatch(queue,/Проверка внешнего оборудования|Старый релиз|Оценка естественности/);
+ assert.match(queue,/Оставшаяся очередь \(3\)/);assert.doesNotMatch(queue,/Проверка внешнего оборудования|Старый релиз|Оценка естественности/);
  assert.match(external,/Проверка внешнего оборудования/);assert.match(external,/Сверка ранее заявленной доставки/);assert.match(external,/Старый релиз/);assert.match(external,/Необязательное наблюдение после выпуска/);assert.match(external,/Оценка естественности/);
  const unknown=renderReport(reportFacts({scope:s,workflow:''},{...progress,measurable:false,stale_sources:['changed'],engineering_delivery:d}),{});
- assert.match(unknown,/Полная очередь \(4\)/);assert.doesNotMatch(unknown,/Доставлено, ожидаются обязательные внешние доказательства/);
+ assert.match(unknown,/Оставшаяся очередь \(4\)/);assert.doesNotMatch(unknown,/Доставлено, ожидаются обязательные внешние доказательства/);
 });
 
 
@@ -169,7 +118,7 @@ test('recent recorded cleanup and feature metrics are visible near top without a
  assert.ok(text.indexOf('Удалены 9 завершённых')<text.indexOf('**На сервере**'));
  assert.doesNotMatch(text,/999 файлов|secret-value|health local|DDL 0|NRestarts|abcdef123456|C:\\Users|home\/user/);
  assert.match(text,/Часть записей не удалось отобразить/);
- assert.match(text,/Полная очередь \(3\)/);
+ assert.match(text,/Оставшаяся очередь \(3\)/);
 });
 test('only actual recorded notes are shown; history and model invented metrics do not become recent facts',()=>{
  const facts=reportFacts({scope,workflow:'Last completed: Сохранены активные данные.\n## Старый отчёт\nRecent results: Удалены 999 файлов.'},progress);
@@ -185,19 +134,6 @@ test('queue table preserves dependency prefix, missing priority, real waiting re
  assert.match(t,/\| Без позиции \| ID: \*\*three\*\* — Память \|/);
 });
 
-test('partial planning: scope alone preserves actual queue; missing scope preserves checkpoint and skips progress subprocess',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-partial-planning-'));try{
-  const dir=path.join(repo,'plans');await fs.mkdir(dir);
-  const sc=path.join(dir,'progress_scope.json'),wf=path.join(dir,'workflow_state.md');
-  await fs.writeFile(sc,JSON.stringify(scope));let calls=0;
-  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root',progressFn:async()=>{calls++;return progress;}});
-  const a=await r.generate('root',undefined,1);assert.match(a,/Контрольная точка отсутствует/);assert.match(a,/Полная очередь \(3\)/);assert.equal(calls,1);
-  await fs.rm(sc);await fs.writeFile(wf,'Human gate: none\nRecent results:\n- Исправлены 2 ошибки.');
-  const b=await r.generate('root',undefined,2);assert.match(b,/Исправлены 2 ошибки/);assert.match(b,/Полная очередь:\*\* не подтверждена/);assert.equal(calls,1);
-  await fs.writeFile(sc,JSON.stringify(scope));const c=await r.generate('root',undefined,3);assert.match(c,/Полная очередь \(3\)/);assert.equal(calls,2);r.reset();
- }finally{await fs.rm(repo,{recursive:true,force:true})}
-});
-
 test('v4.1 native one-task and 1000-task progress uses exactly the recorded closure predicate',async()=>{
  const {queueProgress}=await import('../core.mjs');
  const row=(i)=>({id:`TASK-${i}`,title:'Реальная задача',status:i%2?'READY':'VERIFIED',priority:'P2',queue_position:i+1,blocked_by:[]});
@@ -210,21 +146,6 @@ test('v4.1 native one-task and 1000-task progress uses exactly the recorded clos
  const p=queueProgress(s);assert.deepEqual(p.tasks,{done:0,total:3});assert.equal(p.queue_registration_complete,false);
  assert.deepEqual(p.engineering_delivery.reconcile_task_ids,['TASK-0']);
 });
-test('v4.1 native main progress survives missing Python, with and without old maps',async()=>{
- const repo=await fs.mkdtemp(path.join(os.tmpdir(),'report-native-'));const plan=path.join(repo,'plans');await fs.mkdir(plan);
- const previous=process.env.OPENCODE_PYTHON;process.env.OPENCODE_PYTHON=path.join(repo,'python-does-not-exist');
- try{
-  const row={id:'FIX-01',title:'Исправить ошибку',status:'READY',priority:'P2',queue_position:1,blocked_by:[]};
-  const sc=path.join(plan,'progress_scope.json');await fs.writeFile(sc,JSON.stringify({schema:scope.schema,tasks:[row],owner_inputs:[]}));
-  await fs.writeFile(path.join(plan,'workflow_state.md'),'Status: in_progress\nHuman gate: none\nNext execution: runnable\nProduction: not applicable — Работа локальная.');
-  const r=createReporter({}, {repo,pluginDir:path.dirname(fileURLToPath(new URL('../report.mjs',import.meta.url))),getRoot:()=> 'root'});
-  const a=await r.generate('root',undefined,1);assert.match(a,/0\/1 \(0\.0%\)/);assert.doesNotMatch(a,/Этапы по имеющимся картам/);
-  row.maps=['plans/old-map.json'];await fs.writeFile(sc,JSON.stringify({schema:scope.schema,tasks:[row],owner_inputs:[]}));
-  const b=await r.generate('root',undefined,2);assert.match(b,/0\/1 \(0\.0%\)/);assert.match(b,/Этапы по имеющимся картам/);assert.match(b,/неизвестно/);
-  r.reset();
- }finally{if(previous===undefined)delete process.env.OPENCODE_PYTHON;else process.env.OPENCODE_PYTHON=previous;await fs.rm(repo,{recursive:true,force:true});}
-});
-
 test('v4.2 report distinguishes observed running agents and registry readiness without assuming parallel safety',()=>{
  const s={schema:scope.schema,tasks:[{id:'working',status:'BUILDING'},{id:'free',status:'READY',priority:'P0',blocked_by:[]},{id:'ship',status:'READY_TO_SHIP',priority:'P1',blocked_by:[]},{id:'dependent',status:'READY',priority:'P0',blocked_by:['working']}]};
  const f=reportFacts({scope:s,workflow:'Human gate: none',observed:[{id:'child',state:'running'}]},progress);
@@ -232,3 +153,5 @@ test('v4.2 report distinguishes observed running agents and registry readiness w
  assert.equal(f.readyCandidates,2);
  const missing=renderReport(reportFacts({scope:{tasks:[]},workflow:'',scopeAvailable:false},{measurable:false}));assert.doesNotMatch(missing,/Готовы к следующему шагу/);
 });
+
+test('v6 completed dependencies disappear and terminal report has no invented unknown next step',()=>{const r={schema:scope.schema,tasks:[{id:'a',title:'Готовая задача',status:'VERIFIED',queue_position:1,priority:'P1',blocked_by:[]},{id:'b',title:'Следующая задача',status:'READY',queue_position:2,priority:'P1',blocked_by:['a']}],owner_inputs:[]};let f=reportFacts({scope:r,workflow:'Status: in_progress\nHuman gate: none\nNext execution: runnable'},queueProgress(r));assert.equal(f.tasks[0].blocked_by.length,0);r.tasks[1].status='VERIFIED';f=reportFacts({scope:r,workflow:'Status: done\nHuman gate: none\nNext execution: none'},queueProgress(r),['a']);const out=renderReport(f,{deterministic:true},Date.now(),'rev');assert.match(out,/\*\*b\*\* — Следующая задача/);assert.match(out,/Инженерная очередь завершена/);assert.match(out,/Доступных поручений больше нет/);assert.doesNotMatch(out,/Следующий шаг пока не подтверждён/);});

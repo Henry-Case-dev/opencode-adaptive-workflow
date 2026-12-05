@@ -1,12 +1,18 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import os from "node:os"
 import crypto from "node:crypto"
 import { fileURLToPath } from "node:url"
+import { intelligence } from "./project.mjs"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+const exec = promisify(execFile)
 
 const PLUGIN_ID = "workflow.intelligence"
 const MANAGED_BY = "opencode-global-intelligence-v3"
 const here = path.dirname(fileURLToPath(import.meta.url))
 const backend = path.join(here, "workflow_intel.py")
+const initializedScratch = new Set()
 
 // Single portable storage root: derived from the installed global plugin location.
 // Never derive workflow files from the current repository's parent or system temp.
@@ -66,6 +72,7 @@ async function ensureScratch(repo) {
   // No TTL-based cleanup. Shared tmp/lanes/pycache may be retired only after
   // all project consumers are idle via workflow_housekeeping.py shared-scratch-close.
   // Do not delete reusable repository indexes after each task.
+  initializedScratch.add(root)
 
   return { root, tmp, lanes, pycache }
 }
@@ -74,12 +81,10 @@ async function sessionDirectory(ctx, toolContext) {
   try {
     const raw = await ctx.session.get({ sessionID: toolContext.sessionID })
     const session = raw?.data ?? raw
-    const dir = session?.location?.directory
-    if (typeof dir === "string" && dir.trim()) return dir
-  } catch {
-    // Fall through to process.cwd().
-  }
-  return process.cwd()
+    const dir = session?.directory ?? session?.location?.directory
+    if (session?.id === toolContext.sessionID && typeof dir === "string" && dir.trim()) return dir
+  } catch {}
+  throw new Error("Cannot verify session directory; no index opened")
 }
 
 function pythonCandidates() {
@@ -111,25 +116,9 @@ async function runBackend(repo, args) {
   const failures = []
   for (const prefix of pythonCandidates()) {
     try {
-      const proc = Bun.spawn([...prefix, backend, ...args], {
-        cwd: repo,
-        stdout: "pipe",
-        stderr: "pipe",
-        env,
-      })
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ])
-      if (code === 0) return stdout.trim()
-      // An actual backend failure is not a missing Python executable. Do not
-      // retry indexing or a stateful baseline action with another interpreter.
-      throw Object.assign(new Error(`${prefix.join(" ")}: exit ${code}: ${stderr.trim() || stdout.trim()}`), { backendRan: true })
+      const {stdout}=await exec(prefix[0],[...prefix.slice(1),backend,...args],{cwd:repo,env,windowsHide:true,maxBuffer:32*1024*1024});
+      return stdout.trim()
     } catch (error) {
-      if (error?.backendRan) throw error
-      // Bun may throw on launch; only a proven missing executable permits fallback.
-      if (!/ENOENT|not found|No such file|unable to find executable/i.test(String(error?.code ?? '') + ' ' + String(error))) throw error
       failures.push(`${prefix.join(" ")}: ${String(error)}`)
     }
   }
@@ -139,6 +128,8 @@ async function runBackend(repo, args) {
 }
 
 const ACTIONS = [
+  "task_context",
+  "map",
   "refresh",
   "locate",
   "refs",
@@ -156,14 +147,18 @@ function makeToolDefinition(ctx) {
   return {
   name: "workflow_intel",
   description:
-    "Global repository intelligence and maintenance cache. Git-incremental SQLite + Python AST/light structural index, feature-manifest context/validation, test lifecycle audit, and managed scratch status. Optional navigation and diagnostics; use when helpful, never as an execution or acceptance gate. Current code/runtime remain authoritative.",
+    "Local Project Intelligence: incremental SQLite FTS5 search, Markdown sections, structural symbol/import candidates, shared worktree content, task_context by query/ID, map; history=true explicitly includes archives. Page with limit/offset. Exact source is authoritative. Optional old Python test audit and manifest validation.",
   input: {
     type: "object",
     properties: {
       action: { type: "string", enum: ACTIONS },
       query: { type: "string" },
       feature: { type: "string" },
-      limit: { type: "integer", minimum: 1, maximum: 100 },
+      limit: { type: "integer", minimum: 1 },
+      offset: {type:"integer",minimum:0},
+      task_id:{type:"string"},
+      history:{type:"boolean"},
+      deep:{type:"boolean",description:"Optional Python AST backend for existing advanced locate/refs/impact/manifest/test diagnostics; default native index"},
       full: { type: "boolean" },
     },
     required: ["action"],
@@ -173,6 +168,10 @@ function makeToolDefinition(ctx) {
   async execute(input, toolContext) {
     const dir = await sessionDirectory(ctx, toolContext)
     const repo = await findGitRoot(dir)
+    if (!["test_audit","test_baseline","manifest_validate","scratch_status"].includes(input.action) && !(input.deep&&["locate","refs","impact"].includes(input.action))) {
+      const result=await intelligence(repo,cacheBase(),input,{signal:toolContext.signal});
+      return {structured:result,content:[{type:"text",text:JSON.stringify(result)}]};
+    }
     const argv = [input.action, "--repo", repo, "--limit", String(input.limit ?? 20)]
     if (input.query) argv.push("--query", input.query)
     if (input.feature) argv.push("--feature", input.feature)

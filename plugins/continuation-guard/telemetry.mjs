@@ -2,11 +2,19 @@
 export function createTelemetry(now=Date.now){
   const rows=new Map();
   const recent=new Map();
+  const usages=new Map();
   const fresh=()=>({started:null,steps:new Map(),closedSteps:new Set(),tools:new Map(),closedTools:new Set(),modelMs:0,streamMs:0,streamCount:0,finishedSteps:0,toolMs:0,firstTokenMs:0,firstTokenCount:0,stepCount:0,toolCount:0,toolFailures:0,retries:0,compactions:0,compactionMs:0,compactionStart:null,jobs:0,incomplete:false});
   const duration=(start,t)=>typeof start==='number'&&t>=start?t-start:null;
   function observe(type,id,p={}){
     if(!id)return null;
     const t=now();
+    if(type==='session.usage.updated'){
+      const u=p.usage??p;const tok=u.tokens??u;
+      const num=(...v)=>v.find(x=>typeof x==='number'&&Number.isFinite(x)&&x>=0)??null;
+      const data={input:num(tok.input,tok.inputTokens,tok.prompt_tokens),output:num(tok.output,tok.outputTokens,tok.completion_tokens),cacheRead:num(tok.cache?.read,tok.cacheRead,tok.prompt_cache_hit_tokens),cacheWrite:num(tok.cache?.write,tok.cacheWrite),cacheMiss:num(tok.prompt_cache_miss_tokens,tok.cacheMiss),reasoning:num(tok.reasoning,tok.reasoningTokens),cost:num(u.cost),at:t};
+      if(Object.entries(data).some(([k,v])=>k!=='at'&&v!==null)){usages.set(id,data);while(usages.size>512)usages.delete(usages.keys().next().value);}
+      return null;
+    }
     if(type==='session.execution.started'){
       if(!rows.has(id))rows.set(id,{...fresh(),started:t});
       return null;
@@ -30,11 +38,11 @@ export function createTelemetry(now=Date.now){
     if(['session.compaction.ended','session.compaction.failed'].includes(type)&&row.compactionStart!==null){row.compactionMs+=duration(row.compactionStart,t)??0;row.compactionStart=null;}
     if(type==='experimental.job.updated')row.jobs++;
     if(['session.execution.succeeded','session.execution.failed','session.execution.interrupted'].includes(type)){
-      const result={sessionId:id,outcome:type.split('.').at(-1),wallMs:duration(row.started,t),modelStepMs:row.finishedSteps?row.modelMs:null,providerStreamMs:row.streamCount?row.streamMs:null,toolCallMs:row.toolMs,meanFirstTokenMs:row.firstTokenCount?Math.round(row.firstTokenMs/row.firstTokenCount):null,steps:row.stepCount,tools:row.toolCount,toolFailures:row.toolFailures,retries:row.retries,compactions:row.compactions,compactionMs:row.compactionMs,jobUpdates:row.jobs,incomplete:row.incomplete||row.finishedSteps===0||row.steps.size>0||row.tools.size>0||row.compactionStart!==null,overlappingDurations:true};
+      const result={sessionId:id,outcome:type.split('.').at(-1),wallMs:duration(row.started,t),modelStepMs:row.finishedSteps?row.modelMs:null,providerStreamMs:row.streamCount?row.streamMs:null,toolCallMs:row.toolMs,meanFirstTokenMs:row.firstTokenCount?Math.round(row.firstTokenMs/row.firstTokenCount):null,steps:row.stepCount,tools:row.toolCount,toolFailures:row.toolFailures,retries:row.retries,compactions:row.compactions,compactionMs:row.compactionMs,jobUpdates:row.jobs,incomplete:row.incomplete||row.finishedSteps===0||row.steps.size>0||row.tools.size>0||row.compactionStart!==null,overlappingDurations:true,usageSnapshot:usages.get(id)??null};
       rows.delete(id);recent.set(id,result);while(recent.size>256)recent.delete(recent.keys().next().value);return result;
     }
     if((type.startsWith('session.step.')&&!sid)||(type.startsWith('session.tool.')&&!tid))row.incomplete=true;
     return null;
   }
-  return {observe,markGap(){for(const r of rows.values())r.incomplete=true;},forget(id){rows.delete(id);recent.delete(id);},reset(){rows.clear();recent.clear();},recent(id){return recent.get(id)??null;}};
+  return {observe,usage:id=>usages.get(id)??null,markGap(){for(const r of rows.values())r.incomplete=true;},forget(id){rows.delete(id);recent.delete(id);usages.delete(id);},reset(){rows.clear();recent.clear();usages.clear();},recent(id){return recent.get(id)??null;}};
 }

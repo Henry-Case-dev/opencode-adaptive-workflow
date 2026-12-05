@@ -1,0 +1,2 @@
+import { Rpc } from '@opencode/plugin/rpc';
+export const Dashboard=Rpc.define({id:'workflow.continuation-guard.dashboard',methods:{snapshot:{input:{type:'object',properties:{sessionID:{type:'string'}},required:['sessionID'],additionalProperties:false},output:{type:'object',properties:{text:{type:'string'},usage:{type:'string'},dashboard:{type:'string'}},required:['text','usage'],additionalProperties:false}}},events:{changed:{schema:{type:'object',additionalProperties:false}}}});

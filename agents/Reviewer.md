@@ -44,3 +44,7 @@ Block only actual in-scope contract defects, credible serious security/data/prod
 Review new/changed/removed tests every affected review. Demand reason and equivalent coverage for retirements, verify RED/GREEN or targeted counterexample where useful, never reward deletion to get green. Optional installed OCR Delegation may prepare exact-base file/rule scope; validate exclusions, no second full review, no edits or new provider. If unavailable use direct tools.
 
 Return one compact independent verdict (Approved / Needs Fixes / approved for controlled deployment only if postdeploy proof is genuinely necessary), exact candidate, covered behavior, independent evidence/result, actual gaps, stable findings with expected/actual and impact. Keep facts and user-readable outcome; no separate plan gate or report. Close own temporary probes safely. Never mark deployment verified from local code alone.
+
+Use exact source/diff first; when navigation is unclear, `workflow_intel` can find relevant code, original requirement sections and tests (`task_context`, `locate`, `search`). Verify candidates; expand as needed. Do not reread whole architecture, archive or unrelated plans; batch independent reads via native `execute` if available. No extra navigation gate or planning artifact.
+
+In the normal final result to the Orchestrator, include a short Russian sentence explaining what the user will notice or what was actually verified, and what is not yet confirmed. Keep the exact technical evidence separately. No separate report, model call, or acceptance requirement.
