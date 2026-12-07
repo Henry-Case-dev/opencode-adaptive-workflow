@@ -11,7 +11,7 @@ import {readReportState,reportFacts,renderReport} from '../report.mjs';
 const exec=promisify(execFile);
 const scope=(tasks=[])=>({schema:'openworkflow-progress-scope-v1',tasks,owner_inputs:[]});
 const row=(id,extra={})=>({id,title:'Задача '+id,status:'READY',priority:'P0',queue_position:1,blocked_by:[],...extra});
-const sha='a'.repeat(40), proof={kind:'non_deployment',candidate:sha,review_ref:sha+':review.md',delivery_ref:sha+':result.md',result:'Получен проверенный результат'};
+const sha='a'.repeat(40), proof={kind:'non_deployment',candidate:sha,review_ref:sha+':review.md',delivery_ref:sha+':result.md',result:'Получен проверенный результат',acceptance:{candidate:sha,verdict:'passed',evidence_ref:sha+':result.md',scenarios:['artifact-check']}};
 async function fixture(t){const repo=await fs.mkdtemp(path.join(os.tmpdir(),'workflow-sqlite-'));t.after(()=>fs.rm(repo,{recursive:true,force:true}));return {repo,act:(action,args={})=>workflowAction(repo,{action,...args},{sessionID:'root'})};}
 async function add(act,id,extra={}){return act('add',{id,data:{title:'Задача '+id,...extra}});}
 async function patch(act,id,data,reason){const r=await act('get',{id});return act('update',{id,revision:r.revision,data,reason});}
@@ -57,4 +57,62 @@ test('v7.3 explicit legacy presentation batch preserves assignments, closure, ch
  const listed=await act('list');assert.equal(listed.tasks.find(x=>x.id==='A').presentation.goal,true);
  const ar=await act('get',{id:'A'});await assert.rejects(act('presentation',{data:{rows:[{id:'A',revision:ar.revision,display_goal:'Новая цель'},{id:'OLD',revision:old.revision,status:'DONE',display_title:'Нельзя менять состояние'}]}}),/Invalid presentation row/);assert.deepEqual(await act('get',{id:'A'}),ar);
  const repeated=await act('presentation',{data:{rows:[{id:'A',revision:ar.revision,display_goal:ar.display_goal}]}});assert.equal(repeated.skipped[0].reason,'unchanged');assert.deepEqual(await act('get',{id:'A'}),ar);
+});
+
+test('v7.7 delivery without mandatory acceptance cannot close, candidate and scenarios must match',async t=>{
+ const {act}=await fixture(t);await act('init');await add(act,'PRODUCT',{acceptance_required:['save','reload']});
+ const {acceptance,...oldProof}=proof;const d={...oldProof,kind:'deployment',deployed_commit:sha};
+ await patch(act,'PRODUCT',{status:'READY_TO_SHIP',delivery:d});
+ for(const a of [undefined,{...acceptance,candidate:'b'.repeat(40),scenarios:['save','reload']},{...acceptance,scenarios:['save']},{...acceptance,verdict:'failed',scenarios:['save','reload']}]){
+  await assert.rejects(patch(act,'PRODUCT',{status:'DONE',delivery:{...d,...(a?{acceptance:a}:{})}},'Delivered'),/DONE requires matching candidate acceptance/);
+ }
+ await assert.rejects(patch(act,'PRODUCT',{status:'DONE',delivery:{...d,deferred_req_ids:['reload'],acceptance:{...acceptance,scenarios:['save','reload']}}},'Deferred mandatory'),/DONE requires matching candidate acceptance/);
+ assert.equal((await act('get',{id:'PRODUCT'})).status,'READY_TO_SHIP');
+ const closed=await patch(act,'PRODUCT',{status:'DONE',delivery:{...d,acceptance:{...acceptance,scenarios:['save','reload']}}},'Actual checks passed');assert.equal(closed.status,'DONE');
+});
+test('v7.7 historic closure without acceptance survives migration and display edits; no invented retroactive evidence',async t=>{
+ const {repo,act}=await fixture(t);const {acceptance,...oldProof}=proof;await legacy(repo,JSON.stringify(scope([row('OLD',{status:'DONE',delivery:oldProof})])));await act('init');
+ assert.equal((await act('dispatch')).closed,1);await patch(act,'OLD',{display_title:'Исторический результат'});assert.equal((await act('get',{id:'OLD'})).delivery.acceptance,undefined);
+ await assert.rejects(patch(act,'OLD',{delivery:{...oldProof,result:'Changed closure'}}),/DONE requires matching candidate acceptance/);
+});
+
+test('v7.7 cannot shrink mandatory scenarios at closure or declare a passed scenario deferred',async t=>{
+ const {act}=await fixture(t);await act('init');await add(act,'MANDATORY',{acceptance_required:['artifact-check','reload']});
+ await assert.rejects(patch(act,'MANDATORY',{status:'DONE',acceptance_required:['artifact-check'],delivery:proof},'Attempt shrink'),/cannot remove registered mandatory/);
+ await assert.rejects(patch(act,'MANDATORY',{status:'DONE',delivery:{...proof,deferred_req_ids:['optional'],acceptance:{...proof.acceptance,scenarios:['artifact-check','reload','optional']}}},'Contradiction'),/DONE requires matching candidate acceptance/);
+ const row=await patch(act,'MANDATORY',{status:'READY_TO_SHIP',delivery:{...proof,acceptance:{...proof.acceptance,verdict:'pending'}}});
+ const d=(await act('dispatch')).ready.find(x=>x.id===row.id);assert.equal(d.delivery_recorded,true);assert.equal(d.acceptance_state,'pending');
+});
+
+test('v8 begin returns dispatch without resetting imported or existing assignments; read-only dispatch never creates DB',async t=>{
+ const {repo,act}=await fixture(t);await assert.rejects(act('dispatch'),/No workflow DB/);
+ await legacy(repo,JSON.stringify(scope([row('A'),row('B',{blocked_by:['A']})])));
+ const start=await act('begin');assert.deepEqual(start.ready.map(x=>x.id),['A']);
+ const a=start.ready[0];const c=await act('claim',{id:a.id,revision:a.revision,role:'Builder'});
+ const before=await act('export');const again=await act('begin');assert.equal(again.active[0].assignment.token,c.assignment.token);assert.deepEqual(await act('export'),before);
+});
+test('v8 with_next returns transactional post-mutation dispatch and keeps stale revision/acceptance rejection atomic',async t=>{
+ const {act}=await fixture(t);await act('begin');const added=await act('add',{id:'A',data:{title:'A',acceptance_required:['artifact-check']},with_next:true});
+ assert.equal(added.next.ready[0].id,'A');const c=await act('claim',{id:'A',revision:added.task.revision,role:'Builder'});
+ const b=await act('bind',{id:'A',revision:c.revision,token:c.assignment.token,child_session:'child'});
+ const done=await act('finish',{id:'A',revision:b.revision,token:c.assignment.token,reason:'actual handoff',data:{status:'REVIEW'},with_next:true});
+ assert.equal(done.task.status,'REVIEW');assert.equal(done.next.ready[0].stage,'Reviewer');assert.equal(done.next.active.length,0);
+ await assert.rejects(act('finish',{id:'A',revision:b.revision,token:c.assignment.token,reason:'replay',data:{status:'REVIEW'},with_next:true}),/Stale task revision/);
+ await assert.rejects(act('update',{id:'A',revision:done.task.revision,reason:'not accepted',data:{status:'DONE'},with_next:true}),/DONE requires/);
+ assert.equal((await act('get',{id:'A'})).status,'REVIEW');
+});
+
+test('v8 mandatory scenarios survive intermediate states; linked real owner supersession remains possible',async t=>{
+ const {act}=await fixture(t);await act('begin');const a=await add(act,'SEAMS',{acceptance_required:['catalog','execution','combined']});
+ await assert.rejects(act('update',{id:a.id,revision:a.revision,data:{status:'REVIEW',acceptance_required:['catalog']}}),/cannot remove registered mandatory/);
+ await assert.rejects(act('update',{id:a.id,revision:a.revision,owner_amendment_id:'missing',reason:'change',data:{acceptance_required:['catalog']}}),/requires an actual reconciled owner input/);
+ await act('intake',{data:{id:'OWNER-CHANGE',reconciled:true,target_task_ids:['SEAMS'],source_ref:'plans/current_task.md#owner-amendment'}});
+ const amended=await act('update',{id:a.id,revision:a.revision,owner_amendment_id:'OWNER-CHANGE',reason:'Owner superseded execution scope',data:{acceptance_required:['catalog','combined']}});
+ assert.equal(amended.acceptance_superseded_by,'OWNER-CHANGE');assert.deepEqual(amended.acceptance_required,['catalog','combined']);
+});
+test('v8 cleanup plan is produced only at authorized begin and a real DONE transition, without a second DB read',async t=>{
+ const {repo,act}=await fixture(t);const first={};await workflowAction(repo,{action:'begin'},{maintenance:first});assert.deepEqual(first.closedTaskIds,[]);const a=await add(act,'A');
+ const m={};const c=await workflowAction(repo,{action:'update',id:'A',revision:a.revision,reason:'Actual artifact verified',data:{status:'DONE',delivery:proof}},{maintenance:m});assert.deepEqual(m.closedTaskIds,['A']);
+ const cosmetic={};await workflowAction(repo,{action:'update',id:'A',revision:c.revision,data:{display_title:'Готовая работа'}},{maintenance:cosmetic});assert.equal(cosmetic.closedTaskIds,undefined);
+ const next={};await workflowAction(repo,{action:'begin'},{maintenance:next});assert.deepEqual(next.closedTaskIds,['A']);
 });

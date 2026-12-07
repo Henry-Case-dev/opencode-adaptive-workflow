@@ -7,12 +7,12 @@ export default Plugin.define({
   id:'workflow.continuation-guard',
   async setup(ctx){
     let registration;
-    const guard=await startGuard(ctx,{pluginDir,onChange:()=>registration?.events.emit('changed',{})});
+    const guard=await startGuard(ctx,{pluginDir});
     const dispose=await guard.init();
-    // Experimental GUI RPC is optional on older hosts; core execution never depends on it.
+    // No push notifications, no server-side GUI timer: visible clients pull conditional snapshots.
     if(typeof ctx.rpc?.register==='function')try{
       const {Dashboard}=await import('./rpc.js');
-      registration=await ctx.rpc.register(Dashboard,{snapshot:({sessionID})=>guard.dashboard(sessionID)});
+      registration=await ctx.rpc.register(Dashboard,{snapshot:({sessionID,known,detailed})=>guard.dashboard(sessionID,{known,detailed})});
     }catch(e){console.warn('Workflow dashboard RPC unavailable:',String(e?.message??e));}
     return async()=>{await Promise.allSettled([Promise.resolve().then(()=>dispose?.()),Promise.resolve().then(()=>registration?.dispose?.())]);};
   },

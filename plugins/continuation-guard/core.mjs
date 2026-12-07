@@ -67,7 +67,22 @@ export function deliveryRecorded(row){
   const deferred=Object.hasOwn(d,'deferred_req_ids')?d.deferred_req_ids:[];
   return Array.isArray(deferred)&&deferred.every(nonempty)&&new Set(deferred).size===deferred.length;
 }
-export function closed(row){return !row?.scope_pending_children&&(LEGACY_CLOSED.has(statusOf(row))||(statusOf(row)==='DONE'&&deliveryRecorded(row)));}
+// Acceptance is a separate recorded fact, never inferred from delivery or test counts.
+export function acceptanceRecorded(row){
+  const a=row?.delivery?.acceptance;
+  if(!deliveryRecorded(row)||!a||a.candidate!==row.delivery.candidate||a.verdict!=='passed'||typeof a.evidence_ref!=='string'||!(/^(?:[0-9a-f]{40}|[0-9a-f]{64}):[^\r\n]+$/i.test(a.evidence_ref)))return false;
+  if(!Array.isArray(a.scenarios)||!a.scenarios.length||!a.scenarios.every(nonempty)||new Set(a.scenarios).size!==a.scenarios.length)return false;
+  if(a.scenarios.some(x=>(row.delivery.deferred_req_ids??[]).includes(x)))return false;
+  const required=row.acceptance_required??[];
+  return Array.isArray(required)&&required.every(x=>nonempty(x)&&a.scenarios.includes(x)&&!(row.delivery.deferred_req_ids??[]).includes(x));
+}
+export function acceptanceState(row){
+  if(acceptanceRecorded(row))return 'recorded';
+  if(row?.delivery?.acceptance||row?.acceptance_required?.length&&(deliveryRecorded(row)||statusOf(row)==='DONE'))return 'pending';
+  if(deliveryRecorded(row))return statusOf(row)==='DONE'?'historical-unverified':'pending';
+  return 'not-recorded';
+}
+export function closed(row){return !row?.scope_pending_children&&(LEGACY_CLOSED.has(statusOf(row))||(statusOf(row)==='DONE'&&deliveryRecorded(row)&&acceptanceState(row)!=='pending'));}
 const priorityOf=v=>typeof v==='string'&&/^P[0-9]$/i.test(v)?Number(v[1]):Number.isInteger(v)&&v>=0&&v<=9?v:null;
 const posOf=v=>Number.isSafeInteger(v)&&v>0?v:Number.MAX_SAFE_INTEGER;
 export function taskIndex(scope){
@@ -150,9 +165,10 @@ export function evaluateWork(scope, workflowText) {
   const pending=(Array.isArray(scope.owner_inputs)?scope.owner_inputs:[]).some(x=>x?.reconciled===false&&nonempty(x.id));
   if(header.gateTask){
     const gateRow=ids.get(header.gateTask);
-    if(!gateRow||!PASSIVE.has(statusOf(gateRow))||!certifiedReady.length||certifiedReady.includes(header.gateTask))return {ok:false,reason:'human-gate'};
+    if(!gateRow||!PASSIVE.has(statusOf(gateRow))||certifiedReady.includes(header.gateTask))return {ok:false,reason:'human-gate'};
+    if(!certifiedReady.length&&![...ids.values()].some(r=>r.id!==header.gateTask&&r.assignment))return {ok:false,reason:'human-gate'};
   }
-  const rescueHandoff=(certifiedReady.length>0||pending&&!header.gateTask)&&
+  const rescueHandoff=(certifiedReady.length>0||pending&&!header.gateTask||!!header.gateTask&&[...ids.values()].some(r=>r.id!==header.gateTask&&r.assignment))&&
     (header.inconsistent||header.status!=='in_progress'||header.nextExecution!=='runnable'||!!header.gateTask);
   if(header.inconsistent&&!rescueHandoff)return {ok:false,reason:'checkpoint-ambiguous-no-certified-ready-work'};
   if(header.status==='done'&&!rescueHandoff)return {ok:false,reason:'workflow-not-active'};
@@ -166,7 +182,7 @@ export function evaluateWork(scope, workflowText) {
     // executable. Recover assigned/in-progress work separately; do not loop
     // merely because another task is waiting for its prerequisite.
     if(NEW_READY.has(st)&&Array.isArray(r.blocked_by)&&r.blocked_by.some(id=>!nonempty(id)||!closed(ids.get(id))))return false;
-    return ACTIONABLE.has(st)||st==='DONE'&&!closed(r);
+    return !!r.assignment||ACTIONABLE.has(st)||st==='DONE'&&!closed(r);
   }).length;
   if(!count&&!pending)return {ok:false,reason:'no-actionable-work'};
   return {ok:true,reason:rescueHandoff?'queue-handoff-needed':'actionable-work',count,

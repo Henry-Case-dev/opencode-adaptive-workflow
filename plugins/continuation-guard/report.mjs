@@ -104,7 +104,7 @@ export function clock(t=Date.now()){
 async function read(p){return fs.readFile(p,'utf8');}
 const headingCache=new Map();
 async function sourceForReport(repo){const f=path.join(repo,'plans','current_task.md');try{const st=await fs.stat(f,{bigint:true});const stamp=[st.size,st.mtimeNs,st.ctimeNs].join(':');const cached=headingCache.get(f);if(cached?.stamp===stamp)return cached.source;const source=await read(f);headingCache.set(f,{stamp,source});while(headingCache.size>8)headingCache.delete(headingCache.keys().next().value);return source;}catch{headingCache.delete(f);return '';}}
-export async function readReportState(repo,{withStamps=true}={}){
+export async function readReportState(repo,{withStamps=true,withMapStamps=withStamps}={}){
   // Missing/corrupt planning inputs are independent. Retain the checkpoint
   // even when a small project has no registered queue; never invent an empty queue.
   let data;try{data=await readWorkflow(repo);}catch(e){data={scope:null,workflow:'',backend:'unavailable'};}
@@ -123,7 +123,7 @@ export async function readReportState(repo,{withStamps=true}={}){
       if(relative&& !relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative))refs.add(target);
     }
   }
-  const stamps=withStamps?await Promise.all([...refs].sort().map(async ref=>{
+  const stamps=withMapStamps?await Promise.all([...refs].sort().map(async ref=>{
     try{const st=await fs.stat(ref,{bigint:true});return [ref,String(st.size),String(st.mtimeNs),String(st.ctimeNs)];}
     catch{return [ref,'missing'];}
   })):[];

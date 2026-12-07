@@ -346,4 +346,23 @@ class HygieneTests(unittest.TestCase):
         r=self.cli('unit-close','--repo',self.repo,'--epic','auxprotected','--unit','u','--apply','--confirmed-idle','--confirmed-evidence',ok=False)
         self.assertEqual(3,r.returncode); self.assertTrue(reg.exists()); self.assertTrue(folder.exists()); self.assertFalse(wt.exists())
 
+    def test_sweep_closed_only_explicitly_disposable_closed_unit(self):
+        def make(unit, *extra):
+            return Path(self.cli('allocate','--repo',self.repo,'--epic','epic','--unit',unit,'--kind','probe',*extra).stdout.strip())
+        a=make('done','--discard-on-close'); (a/'scratch.txt').write_text('temporary')
+        old=make('done'); live=make('live','--discard-on-close'); protected=make('done','--discard-on-close'); (protected/'workflow.db').write_text('protected')
+        def sweep(apply=False):
+            args=[sys.executable,str(self.script),'sweep-closed','--repo',str(self.repo)]
+            if apply: args.append('--apply')
+            r=subprocess.run(args,input=json.dumps({'closed_task_ids':['done']}),capture_output=True,text=True,check=True)
+            return json.loads(r.stdout)
+        preview=sweep();self.assertEqual(preview['removed'],0);self.assertTrue(a.exists())
+        result=sweep(True);self.assertEqual(result['removed'],1);self.assertFalse(a.exists());self.assertTrue(old.exists());self.assertTrue(live.exists());self.assertTrue(protected.exists())
+        self.assertIn(str(old),result['legacy_review']);self.assertEqual(sweep(True)['removed'],0)
+
+    def test_discard_opt_in_requires_scoped_scratch_not_evidence(self):
+        for args in [('--kind','probe'),('--kind','report','--unit','done'),('--kind','artifact','--unit','done')]:
+            r=self.cli('allocate','--repo',self.repo,'--epic','epic','--discard-on-close',*args,ok=False)
+            self.assertNotEqual(r.returncode,0)
+
 if __name__=='__main__':unittest.main()

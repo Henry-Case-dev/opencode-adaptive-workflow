@@ -124,7 +124,7 @@ def managed_safe(path):
             return False
         if any(x.lower() in PROTECTED_NAMES for x in dirs + files):
             return False
-        if any(Path(x).suffix.lower() in PROTECTED_SUFFIXES for x in files):
+        if any(x.lower()=='.env' or x.lower().startswith('.env.') or Path(x).suffix.lower() in PROTECTED_SUFFIXES for x in files):
             return False
     return True
 
@@ -139,10 +139,14 @@ def allocate(args):
     repo = canonical(args.repo)
     if not (repo/'.git').exists():
         raise RuntimeError('Not a Git project root')
+    discard = getattr(args, 'discard_on_close', False)
+    if discard and (not args.unit or args.kind not in {'probe', 'temp'}):
+        raise ValueError('--discard-on-close requires a task ID and probe/temp kind; never use for evidence or shared output')
     path = ROOT/'runs'/project_id(repo)/epic_id(args.epic)/(args.kind + '-' + secrets.token_hex(5))
     path.mkdir(parents=True, exist_ok=False)
     atomic_json(path/MARK, {'schema': 2, 'kind': args.kind, 'repo': str(repo), 'epic': args.epic,
-                            **({'unit': args.unit} if args.unit else {})})
+                            **({'unit': args.unit} if args.unit else {}),
+                            **({'discard_on_close': True} if discard else {})})
     print(path)
 
 
@@ -179,10 +183,39 @@ def register_worktree(args):
     print('Registered:',wt)
 
 
-def process_uses(path):
-    """Best-effort: True if a readable process cwd or command line uses path."""
+def processes_using(paths, strict=False):
+    """One process snapshot per batch; unknown strict scan retains candidates.
+
+    This is supplementary to explicit exclusive, disposable ownership. It is
+    not a proof about all external or future consumers.
+    """
+    paths = [Path(p) for p in paths]
+    if not paths: return set()
+    needles = [(p, os.path.normcase(str(p.resolve()))) for p in paths]
+    def matches(cmd, cwd):
+        return {p for p, needle in needles if needle in cmd or cwd == needle or cwd.startswith(needle+os.sep)}
     if os.name != 'nt':
-        return False
+        if not strict: return set()
+        proc = Path('/proc')
+        if not proc.is_dir(): return set(paths)
+        used = set()
+        try:
+            for entry in proc.iterdir():
+                if not entry.name.isdigit() or int(entry.name) == os.getpid(): continue
+                try:
+                    if hasattr(os, 'getuid') and entry.stat().st_uid != os.getuid(): continue
+                    cwd = str((entry/'cwd').resolve(strict=True))
+                    cmd = (entry/'cmdline').read_bytes().decode('utf-8','replace')
+                    used.update(matches(cmd, cwd))
+                    # A process can use an open scratch file with an unrelated cwd.
+                    for fd in (entry/'fd').iterdir():
+                        try: target = os.readlink(fd)
+                        except FileNotFoundError: continue
+                        used.update(matches('', target))
+                except (FileNotFoundError, ProcessLookupError): continue
+                except OSError: return set(paths)
+            return used
+        except OSError: return set(paths)
     try:
         import ctypes
         from ctypes import wintypes
@@ -226,23 +259,25 @@ def process_uses(path):
         run = subprocess.run(['powershell', '-NoProfile', '-Command',
                               'Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress'],
                              capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        if strict and (run.returncode != 0 or not run.stdout.strip()): return set(paths)
         data = json.loads(run.stdout) if run.stdout.strip() else []
         if isinstance(data, dict):
             data = [data]
-        needle = os.path.normcase(str(path))
+        used = set()
         for item in data:
             pid = int(item.get('ProcessId') or 0)
-            cmd = item.get('CommandLine') or ''
-            if needle in os.path.normcase(cmd):
-                return True
-            cwd = cwd_of(pid) if pid else ''
-            if cwd:
-                cwd_n = os.path.normcase(cwd)
-                if cwd_n == needle or cwd_n.startswith(needle + os.sep):
-                    return True
-        return False
+            if pid == os.getpid(): continue
+            cmd = os.path.normcase(item.get('CommandLine') or '')
+            cwd = os.path.normcase(cwd_of(pid)) if pid else ''
+            used.update(matches(cmd, cwd))
+        return used
     except Exception:
-        return False
+        return set(paths) if strict else set()
+
+
+def process_uses(path, strict=False):
+    """Compatibility for existing explicit housekeeping operations."""
+    return Path(path) in processes_using([path], strict=strict)
 
 
 def inspect_worktree(repo, wt):
@@ -317,6 +352,65 @@ def run_close(args):
     print(f'Run close: removed={deleted}; retained={skipped}; mode=' + ('APPLY' if args.apply else 'DRY-RUN'))
     if args.apply and skipped:
         return 3
+    return 0
+
+
+def sweep_closed(args):
+    """Ordinary workflow boundary: consume canonical closed, unassigned task IDs.
+
+    Only explicitly opted-in non-shared scratch may be automatically removed.
+    Old markers, unknown data, evidence, worktrees, caches and dirty outputs
+    require ordinary verified cleanup; no inference from names/age/size.
+    """
+    repo = canonical(args.repo)
+    payload = json.load(sys.stdin)
+    ids = payload.get('closed_task_ids') if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(x, str) and x for x in ids):
+        raise ValueError('Expected closed_task_ids from canonical workflow')
+    closed = set(ids)
+    removed, retained, legacy, eligible = [], [], [], []
+    for part in ('runs', 'temp'):
+        project = ROOT / part / project_id(repo)
+        if not project.is_dir() or not safe_chain(project, ROOT):
+            continue
+        for epic_dir in sorted(project.iterdir()):
+            if not epic_dir.is_dir() or not safe_chain(epic_dir, ROOT):
+                continue
+            for folder in sorted(epic_dir.iterdir()):
+                if not folder.is_dir() or not safe_chain(folder, ROOT):
+                    continue
+                marker = read_marker(folder)
+                if not isinstance(marker, dict) or marker.get('repo') != str(repo) or marker.get('unit') not in closed:
+                    continue
+                epic = marker.get('epic')
+                if not isinstance(epic, str) or not epic:
+                    continue
+                reason = run_reason(repo, epic, folder, marker['unit'])
+                if reason:
+                    retained.append({'path': str(folder), 'reason': reason}); continue
+                if marker.get('discard_on_close') is not True or marker.get('kind') not in {'probe', 'temp'}:
+                    legacy.append(str(folder)); continue
+                if not args.apply:
+                    retained.append({'path': str(folder), 'reason': 'preview; explicitly disposable'}); continue
+                eligible.append((folder, marker, epic))
+    used = processes_using([folder for folder, _, _ in eligible], strict=True)
+    for folder, marker, epic in eligible:
+        if folder in used:
+            retained.append({'path': str(folder), 'reason': 'process uses path or process scan unavailable'}); continue
+        # Revalidate marker and containment after process inspection.
+        if read_marker(folder) != marker or run_reason(repo, epic, folder, marker['unit']):
+            retained.append({'path': str(folder), 'reason': 'scope changed'}); continue
+        try:
+            shutil.rmtree(folder)
+            if folder.exists() or is_redirect(folder):
+                retained.append({'path': str(folder), 'reason': 'not removed'})
+            else:
+                removed.append(str(folder))
+        except OSError as exc:
+            retained.append({'path': str(folder), 'reason': str(exc)})
+    # No recursive project scan, no deletion of checkout or its auxiliary cache.
+    print(json.dumps({'removed':len(removed), 'removed_paths':removed, 'retained':retained,
+                      'legacy_review':legacy}, ensure_ascii=False))
     return 0
 
 
@@ -710,7 +804,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     sub=ap.add_subparsers(dest='command',required=True)
     a=sub.add_parser('init');a.set_defaults(action=init)
-    a=sub.add_parser('allocate');a.add_argument('--repo',required=True);a.add_argument('--epic',required=True);a.add_argument('--unit');a.add_argument('--kind',choices=sorted(SAFE_KINDS),default='temp');a.set_defaults(action=allocate)
+    a=sub.add_parser('allocate');a.add_argument('--repo',required=True);a.add_argument('--epic',required=True);a.add_argument('--unit');a.add_argument('--kind',choices=sorted(SAFE_KINDS),default='temp');a.add_argument('--discard-on-close',action='store_true');a.set_defaults(action=allocate)
     a=sub.add_parser('worktree-path');a.add_argument('--repo',required=True);a.add_argument('--epic',required=True);a.set_defaults(action=worktree_path)
     a=sub.add_parser('register-worktree');a.add_argument('--repo',required=True);a.add_argument('--epic',required=True);a.add_argument('--unit');a.add_argument('--path',required=True);a.set_defaults(action=register_worktree)
     for command, action in (('run-close', run_close), ('unit-close', unit_close)):
@@ -725,6 +819,7 @@ def main():
         a.add_argument('--confirmed-evidence',action='store_true')
         a.add_argument('--apply',action='store_true')
         a.set_defaults(action=action)
+    a=sub.add_parser('sweep-closed');a.add_argument('--repo',required=True);a.add_argument('--apply',action='store_true');a.set_defaults(action=sweep_closed)
     a=sub.add_parser('unit-check');a.add_argument('--repo',required=True);a.add_argument('--epic',required=True);a.add_argument('--unit',required=True);a.add_argument('--retention-file');a.set_defaults(action=unit_check)
     a=sub.add_parser('inventory');a.add_argument('--sizes',action='store_true');a.add_argument('--repo',help='compact read-only ownership summary for one project');a.add_argument('--all-paths',action='store_true',help='include all owned and unattributed paths in --repo report');a.set_defaults(action=inventory)
     a=sub.add_parser('shared-scratch-close')

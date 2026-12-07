@@ -1,5 +1,5 @@
 /**
- * OpenCode V2 continuation guard (v7.3.0). Opts in implicitly only through a real primary
+ * OpenCode V2 continuation guard (v8.0.0). Opts in implicitly only through a real primary
  * Orchestrator MODEL CONTEXT hook; NEVER parses user text or starts stale sessions.
  * Uses V2 session.execution.* lifecycle, not deprecated session.idle.
  */
@@ -9,11 +9,12 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { normalizePath, evaluateWork, sessionMatches, eventSessionId, eventReason,
   safePermissionCount, fingerprint, assessAttempt, positiveInt, certifiedReadyQueueIds, queueProgress } from './core.mjs';
-import {createDashboard,observeAssistantText,latestAssistantText,nativeDiagnostic,errorCategory} from './dashboard.mjs';
+import {createDashboard,observeAssistantText,nativeDiagnostic,errorCategory} from './dashboard.mjs';
 import {createTelemetry} from './telemetry.mjs';
 import {readWorkflow,workflowAction} from './storage.mjs';
+import {sweepClosedScratch} from './hygiene.mjs';
 
-const RESUME_TEXT = 'Автопродолжение текущей сессии, не новое поручение и не разрешение. Сверь каноническую очередь и реальные Assignment/child/job; используй уже полученные результаты. Обработай готовые результаты и запусти все реально независимые доступные задачи нативными фоновыми subagent, не ожидая завершения остальных. Используй workflow_tasks для актуальной очереди, назначения и фиксации результата. Если установлен эксклюзивный фокус, назначай только допущенные задачи этого эпика и его необходимые зависимости. В обычном режиме приоритет определяет порядок назначения, а не глобальный барьер. Проверь границы записи и общие ресурсы; не запускай дубликаты. Не повторяй историческую приёмку без конкретного дефекта. Уточни только мешающие записи. Не обходи реальные разрешения, не дублируй исполнителей, не пиши тестовые сообщения в рабочие чаты. Сначала продвижение работы, затем кратко сообщи владельцу только значимые изменения или конкретный вопрос. Подробная очередь находится в GUI.';
+const RESUME_TEXT = 'Автопродолжение, не новое поручение и не разрешение. Сверь назначения и результаты через workflow_tasks, продолжи всю доступную независимую работу в текущем фокусе по AGENTS.md. Сохрани уникальные результаты, не дублируй исполнителей, соблюдай полномочия. Владельцу сообщи только существенный результат или конкретный вопрос.';
 const defaults = Object.freeze({enabled:true,pollMs:20000,minIdleMs:60000,cooldownMs:90000,
   maxAttemptsWithoutProgress:2,maxIdleAgeHours:8,dryRun:false,sessionLeaseHours:36,agent:'Orchestrator',reportEnabled:true,livenessSilenceMinutes:30});
 const empty = () => ({version:4,armedSessionId:null,agent:null,armedUntil:0,
@@ -34,13 +35,13 @@ function bounded(promise,ms,label,controller){
 function eventType(e){return e?.type ?? e?.details?.type ?? ''}
 // Do not return old migration payloads on every mutation. Full task is explicit, never discarded.
 export function compactTaskResult(row){
-  const keys=['id','title','display_title','display_goal','display_result','status','priority','queue_position','parent_id','blocked_by','spec_ref','source_ref','maps','revision','assignment','blocker','result','delivery','execution_state','created_at','started_at','completed_at','cancellation_reason','scope_pending_children'];
-  const out={},omitted=[];for(const [k,v] of Object.entries(row??{})){if(k==='assignment'&&v&&typeof v==='object'){out[k]=Object.fromEntries(Object.entries(v).filter(([a,b])=>['token','child_session','role','worktree','write_scope','parent_session','root_session','scope','claimed_at','started_at'].includes(a)&&(a==='token'||JSON.stringify(b)?.length<=4000)));if(Object.keys(out[k]).length!==Object.keys(v).length)omitted.push(k);}else if(keys.includes(k)&&(['id','revision','status','priority','assignment','blocked_by','spec_ref','source_ref'].includes(k)||JSON.stringify(v)?.length<=4000))out[k]=v;else omitted.push(k);}
+  const keys=['id','title','display_title','display_goal','display_result','status','priority','queue_position','parent_id','blocked_by','spec_ref','source_ref','maps','revision','assignment','blocker','result','candidate_commit','base_commit','delivery','acceptance_required','acceptance_superseded_by','execution_state','created_at','started_at','completed_at','cancellation_reason','scope_pending_children'];
+  const out={},omitted=[];for(const [k,v] of Object.entries(row??{})){if(k==='assignment'&&v&&typeof v==='object'){out[k]=Object.fromEntries(Object.entries(v).filter(([a,b])=>['token','child_session','role','worktree','write_scope','parent_session','root_session','native_parent_session','scope','claimed_at','started_at'].includes(a)&&(a==='token'||JSON.stringify(b)?.length<=4000)));if(Object.keys(out[k]).length!==Object.keys(v).length)omitted.push(k);}else if(keys.includes(k)&&(['id','revision','status','priority','assignment','blocked_by','spec_ref','source_ref'].includes(k)||JSON.stringify(v)?.length<=4000))out[k]=v;else omitted.push(k);}
   if(omitted.length)out.additional_fields={keys:omitted,access:'get with full:true'};return out;
 }
 
 export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setIntervalFn=setInterval,
-  clearIntervalFn=clearInterval,stateReader=readWorkflow,onChange=()=>{}}={}){
+  clearIntervalFn=clearInterval,stateReader=readWorkflow}={}){
   const repo=path.resolve(ctx.location?.directory ?? ctx.location?.project?.canonical ?? process.cwd());
   const stateKey=`guard/v4/${crypto.createHash('sha256').update(normalizePath(repo)).digest('hex').slice(0,20)}`;
   const logRoot=path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'.local','state'),'OpenCode','continuation-guard');
@@ -56,10 +57,35 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   let eventController=new AbortController();
   let automaticPromptInFlight=false;
   const runningChildren=new Set();
+  // Project assignments are durable; primary execution lease is separate. Only
+  // known assignment child IDs may cross a root handoff, never arbitrary sessions.
+  let assignmentChildren=new Map();
+  function syncAssignments(scope){
+    if(!Array.isArray(scope?.tasks))return;
+    const next=new Map();
+    for(const row of scope.tasks){const a=row.assignment;if(typeof a?.child_session!=='string'||!a.child_session||!a.token)continue;
+      const id=a.child_session,parent=a.native_parent_session??a.root_session??a.parent_session;
+      next.set(id,{parent,role:a.role,token:a.token});
+      const old=assignmentChildren.get(id);if((old&&old.token!==a.token)||(s.childSessions[id]?.assignmentToken&&s.childSessions[id].assignmentToken!==a.token)){delete s.childSessions[id];liveObserved.delete(id);runningChildren.delete(id);}
+      const r=rememberChild(id);r.role=a.role??r.role;r.assignmentToken=a.token;
+      if(!r.parentID&&parent)r.parentID=parent;
+    }
+    for(const [id] of assignmentChildren)if(!next.has(id)&&s.childSessions[id]?.parentID&&s.childSessions[id].parentID!==s.armedSessionId){delete s.childSessions[id];runningChildren.delete(id);liveObserved.delete(id);}
+    assignmentChildren=next;
+  }
+  function switchPrimary(id,scope){
+    syncAssignments(scope);
+    const kept=Object.fromEntries(Object.entries(s.childSessions??{}).filter(([cid])=>assignmentChildren.has(cid)));
+    s={...empty(),childSessions:kept};
+    for(const cid of runningChildren)if(!assignmentChildren.has(cid))runningChildren.delete(cid);
+    for(const cid of liveObserved)if(!assignmentChildren.has(cid))liveObserved.delete(cid);
+    nativeIdleFor=null;
+  }
+  const liveObserved=new Set(); // UI evidence only; never releases an assignment.
   // Runtime observations only. No elapsed-time cancellation or invented terminal state.
   let nativeIdleFor=null;
   const terminalStates=new Set(['succeeded','failed','interrupted','quiescent']);
-  const incidentKey=(id,r,kind)=>crypto.createHash('sha256').update(JSON.stringify([s.armedSessionId,id,r.startedAt??r.at??0,kind])).digest('hex');
+  const incidentKey=(id,r,kind)=>crypto.createHash('sha256').update(JSON.stringify([s.armedSessionId,id,r.assignmentToken??null,r.startedAt??r.at??0,kind])).digest('hex');
   const liveState=(r)=>r.diagnosis??r.state??'observed';
   function rememberChild(id,extra={}){
     const children=s.childSessions??(s.childSessions={});
@@ -70,13 +96,13 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     const r=s.childSessions?.[id];if(!r||terminalStates.has(r.state)||r.state==='missing')return;
     if(/^(session\.(step|tool|text|reasoning|compaction)\.|session\.retry\.scheduled)/.test(type)){
       r.activityAt=now();delete r.diagnosis;
+      if(r.state==='running'||r.state==='observed'){r.state='running';runningChildren.add(id);liveObserved.add(id);}
     }
   }
 
   let lastConfig=null;
   const repoHash=stateKey.slice(-12);
   const loadedAt=now();
-  const notify=()=>{try{Promise.resolve(onChange()).catch(()=>{});}catch{}};
   const logEvent=(event,detail={})=>log(event,{project:repoHash,...detail});
   // GUI is a read-only projection; no Reporter model, publication or repair loop.
   const telemetry=createTelemetry(now), verifiedAgents=new Map(), systemSignatures=new Map();
@@ -85,17 +111,25 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   const sessionLookups=new Map();
   // Share only concurrent native identity reads; no persistent permission/session cache.
   function toolSession(id){if(sessionLookups.has(id))return sessionLookups.get(id);const job=bounded(ctx.session.get({sessionID:id}),10000,'workflow-tool-session');sessionLookups.set(id,job);job.finally(()=>{if(sessionLookups.get(id)===job)sessionLookups.delete(id);}).catch(()=>{});return job;}
-  const reportObserved=()=>Object.entries(s.childSessions??{}).filter(([,r])=>!r.waitConfirmed||!!r.diagnosis||(r.at??0)>=s.lastStartedAt).map(([id,r])=>({id,state:liveState(r),role:r.role??null,startedAt:r.startedAt??r.at??null,activityAt:r.activityAt??null}));
-  const dashboardReader=createDashboard({repo,pluginDir,now,onChange:notify});
-  const reportInstruction=`REPORT CONTRACT: supersedes all historical full-report instructions. Never invoke a Reporter, workflow_report, or copy a canonical report/table into chat. Native GUI reads SQLite and native observations without inference. In the main conversation reply in natural Russian to the actual user request; on material work boundaries only give a short factual delta, including concrete outcomes, next action or a real question when relevant. Do not generate a message or model turn solely to update the dashboard. Persist concise Russian checkpoint facts (Production, Active feature, Active lanes, Last completed, Recent results, Next unlocks, Join barriers; only those actually known) in the existing checkpoint during ordinary engineering updates. On ordinary add/update/finish write short Russian display_title and display_goal (what will change for the user) and display_result (what actually changed, what remains unverified) when known; keep original title/spec/technical result/delivery intact. Write checkpoint prose in simple Russian: result, effect, next step and concrete reason for any wait. Do not copy English technical logs into user-facing fields. When claiming an existing task, data.display_title and data.display_goal may accompany the real claim if the facts are already known. These fields are optional, not engineering gates; do not make an extra model call or task mutation just to populate them. No automatic legacy rewriting or extra calls solely for presentation. Only when the owner explicitly requests readable legacy descriptions, use presentation with data.rows (id, current revision, Russian display fields) for unassigned tasks, preserve every engineering field, skip stale/assigned rows; do not reopen tasks or run a background translator. For authorized engineering initialize workflow once and use workflow_tasks dispatch view. Batch independent compatible reads using native execute when exposed; discover actual signatures, return each result/error, fallback directly for failed reads only. Never blindly replay a mutation or a partially successful batch. Do not initialize on read-only advice.`;
+  const unboundAssignments=scope=>(scope?.tasks??[]).filter(r=>r.assignment&&!r.assignment.child_session);
+  const reportObserved=()=>Object.entries(s.childSessions??{}).filter(([id,r])=>assignmentChildren.has(id)||!r.waitConfirmed||!!r.diagnosis||(r.at??0)>=s.lastStartedAt).map(([id,r])=>({id,state:liveState(r)==='running'&&!liveObserved.has(id)?'observed':liveState(r),role:r.role??null,startedAt:r.startedAt??r.at??null,activityAt:r.activityAt??null}));
+  const dashboardReader=createDashboard({repo,pluginDir,now});
+  const answerKey=id=>`${stateKey}/dashboard-answer/${id}`;
+  const answerLoads=new Map();
+  async function currentAnswer(id){
+    const live=assistantTexts.get(id)?.answer;if(live)return live;
+    if(!answerLoads.has(id)){const p=Promise.resolve().then(()=>ctx.storage.get(answerKey(id))).catch(()=>null);answerLoads.set(id,p);while(answerLoads.size>128)answerLoads.delete(answerLoads.keys().next().value);}
+    const saved=await answerLoads.get(id);return assistantTexts.get(id)?.answer??(typeof saved?.text==='string'?saved:null);
+  }
+  const reportInstruction=`REPORT CONTRACT: supersedes legacy report instructions. Native GUI reads SQLite; no Reporter, workflow_report, full chat tables or report-only turns. Reply to the owner in plain Russian; record grounded display fields and concise checkpoint facts during real work (reporting.md). Follow AGENTS.md; for authorized work use workflow_tasks begin/dispatch, preserve revisions and native assignments. New DONE requires matching mandatory acceptance. Reconcile uncertain writes before retry; no duplicate child or invented liveness. Respect scoped blockers and actual global permissions/stops.`;
   function injectReportInstruction(event){
     if(!Array.isArray(event.system))return;
     const index=event.system.findIndex(p=>p?.type==='text'&&p.text?.startsWith('REPORT CONTRACT:'));
     if(index>=0)event.system[index]={type:'text',text:reportInstruction};else event.system.push({type:'text',text:reportInstruction});
   }
   function rememberDiagnostic(id,d){
-    const prior=diagnostics.get(id)??{executeCalls:0,executeSuccess:0,executeFailures:0,retries:0,rateLimits:0,last:null};
-    for(const k of ['executeCalls','executeSuccess','executeFailures','retries','rateLimits'])prior[k]+=d[k]??0;
+    const prior=diagnostics.get(id)??{executeCalls:0,executeSuccess:0,executeFailures:0,retries:0,rateLimits:0,billingErrors:0,interruptions:0,transportErrors:0,last:null};
+    for(const k of ['executeCalls','executeSuccess','executeFailures','retries','rateLimits','billingErrors','interruptions','transportErrors'])prior[k]+=d[k]??0;
     if(d.last)prior.last=d.last;
     diagnostics.set(id,prior);while(diagnostics.size>512)diagnostics.delete(diagnostics.keys().next().value);
   }
@@ -114,11 +148,11 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   async function save(){if(lastConfig?.enabled)await ctx.storage.set(stateKey,s)}
   async function clear(reason){
     if(!s.armedSessionId)return;
-    const id=s.armedSessionId;s=empty();runningChildren.clear();nativeIdleFor=null;await save();
+    const id=s.armedSessionId;const kept=Object.fromEntries(Object.entries(s.childSessions??{}).filter(([cid])=>assignmentChildren.has(cid)));s={...empty(),childSessions:kept};for(const cid of runningChildren)if(!assignmentChildren.has(cid))runningChildren.delete(cid);for(const cid of liveObserved)if(!assignmentChildren.has(cid))liveObserved.delete(cid);nativeIdleFor=null;await save();
     await logEvent('disarmed',{sessionId:id,reason});
   }
   async function eligibility(){
-    try{const data=await stateReader(repo);return {...data,decision:data.backend==='sqlite'?evaluateWork(data.scope,data.workflow):{ok:false,reason:'workflow-db-not-initialized'},stamps:{scope:data.stamp,workflow:data.stamp}};}
+    try{const data=await stateReader(repo);if(data.backend==='sqlite')syncAssignments(data.scope);return {...data,decision:data.backend==='sqlite'?evaluateWork(data.scope,data.workflow):{ok:false,reason:'workflow-db-not-initialized'},stamps:{scope:data.stamp,workflow:data.stamp}};}
     catch(e){await logEvent('workflow-storage-unavailable',{message:safeError(e)});return {scope:null,workflow:'',decision:{ok:false,reason:'workflow-storage-unavailable'},stamps:{scope:0,workflow:0}};}
   }
   async function modelContext(event){
@@ -157,12 +191,12 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       // After manual interruption, a generic conversation is insufficient to
       // resume an old job. Wait until the checkpoint is updated by this run.
       if(s.suspended && s.pendingOwnerPrompt && stamps.workflow<(s.suspendedAt||0))return;
-      if(s.armedSessionId && s.armedSessionId!==id)await clear('new-active-session');
+      if(s.armedSessionId && s.armedSessionId!==id){const oldRoot=s.armedSessionId;switchPrimary(id,scope);await logEvent('primary-handoff',{from:oldRoot,to:id,assigned:assignmentChildren.size});}
       // A fresh actual model dispatch after owner interaction naturally arms.
       // An interrupt can re-arm only after a new EXTERNAL user admission.
       if(s.suspended && !s.pendingOwnerPrompt)return;
       const fresh=s.armedSessionId!==id;
-      if(fresh){s=empty();runningChildren.clear();nativeIdleFor=null;}
+      if(fresh){switchPrimary(id,scope);}
       // Retain terminal observations for this root: paginated inventory may
       // include old sessions forever. Removing them would turn every old
       // successful wait into a new completion notice.
@@ -190,16 +224,23 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
   // its result was delivered to the parent. Keep child identities in the same
   // durable guard state; a process-local Set alone is lost on desktop restart.
   async function trackChild(event,id,type){
-    if(!s.armedSessionId || !id || id===s.armedSessionId)return false;
+    if(!id||id===s.armedSessionId||!s.armedSessionId&&!assignmentChildren.has(id))return false;
     const p=event?.properties??event?.data??{};
     let parent=p.info?.parentID??p.parentID??null;let childRole=p.info?.agent??p.agent;
-    if(!parent && s.childSessions?.[id])parent=s.armedSessionId;
+    if(!parent && s.childSessions?.[id])parent=s.childSessions[id].parentID??s.armedSessionId;
     if(!parent){
       try{const info=await bounded(ctx.session.get({sessionID:id}),4000,'child-get');
         parent=(info?.data??info)?.parentID??null;childRole=(info?.data??info)?.agent??childRole;}
       catch{return false;}
     }
-    if(parent!==s.armedSessionId)return false;
+    if(parent!==s.armedSessionId){
+      const binding=assignmentChildren.get(id);if(!binding)return false;
+      if(parent!==(s.childSessions?.[id]?.parentID??binding.parent)){
+        try{const [rawChild,rawParent]=await Promise.all([toolSession(id),toolSession(parent)]);const child=rawChild?.data??rawChild;const root=rawParent?.data??rawParent;
+          if(assignmentChildren.get(id)!==binding||child?.id!==id||child.parentID!==parent||!sessionMatches(root,parent,repo,lastConfig?.agent??defaults.agent))return false;
+        }catch{return false;}
+      }
+    }
     const children=s.childSessions??(s.childSessions={});
     const prev=children[id]??{state:'observed',at:now(),startedAt:now(),activityAt:now()};
     let state=prev.state;
@@ -215,10 +256,10 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       delete children[id].diagnosis;
       if(state==='running'){children[id].startedAt=now();children[id].everPending=false;delete children[id].reconciledAt;delete children[id].jobStatus;delete children[id].jobAt;delete children[id].jobID;}
     }else children[id]=prev;
+    children[id].parentID=parent;
     if(typeof childRole==='string'&&/^(Builder|Reviewer|Architect|PM|DevOps|Memory|Arbiter)$/i.test(childRole))children[id].role=childRole;
-    if(state!==prev.state)notify();
-    if(state==='running')runningChildren.add(id);
-    else if(['succeeded','failed','interrupted','missing'].includes(state))runningChildren.delete(id);
+    if(state==='running'){runningChildren.add(id);if(!liveObserved.has(id)){liveObserved.add(id);}}
+    else if(['succeeded','failed','interrupted','missing'].includes(state)){runningChildren.delete(id);liveObserved.delete(id);}
     await save();
     if(['succeeded','failed','interrupted'].includes(state)&&prev.state!==state){
       
@@ -252,16 +293,18 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(isObserved){
       const p=event?.properties??event?.data??{};
       const metric=telemetry.observe(type,id,p);
-      if(type==='session.usage.updated'||metric)notify();
       if(metric)await logEvent('execution-telemetry',metric);
       const diagnostic=nativeDiagnostic(type,p,now(),toolRoutes,id);
-      if(diagnostic){rememberDiagnostic(id,diagnostic);if(diagnostic.last)await logEvent('native-tool-provider-diagnostic',{sessionId:id,...diagnostic.last});notify();}
+      if(diagnostic){rememberDiagnostic(id,diagnostic);if(diagnostic.last&&type!=='session.tool.called'&&type!=='session.tool.success')await logEvent('native-tool-provider-diagnostic',{sessionId:id,...diagnostic.last});}
     }
     if(isPrimary&&type==='session.text.ended'){
-      if(observeAssistantText(assistantTexts,id,event?.properties??event?.data??{},now()))notify();
+      observeAssistantText(assistantTexts,id,event?.properties??event?.data??{},now());
     }
-    if(type==='session.deleted'){assistantTexts.delete(id);diagnostics.delete(id);verifiedAgents.delete(id);telemetry.forget(id);}
-    if(!s.armedSessionId)return;
+    if(isPrimary&&['session.execution.succeeded','session.execution.failed','session.execution.interrupted'].includes(type)){
+      const answer=assistantTexts.get(id)?.answer;if(answer&&answer!==answerLoads.get(id)?.saved){const loaded=Promise.resolve(answer);loaded.saved=answer;answerLoads.set(id,loaded);while(answerLoads.size>128)answerLoads.delete(answerLoads.keys().next().value);try{await ctx.storage.set(answerKey(id),answer);}catch{}}
+    }
+    if(type==='session.deleted'){assistantTexts.delete(id);answerLoads.delete(id);diagnostics.delete(id);verifiedAgents.delete(id);telemetry.forget(id);try{await ctx.storage.remove?.(answerKey(id));}catch{}}
+    if(!s.armedSessionId&&!assignmentChildren.has(id))return;
     if(id!==s.armedSessionId){
       activity(id,type);
       if(['session.created','session.execution.started','session.execution.succeeded',
@@ -328,7 +371,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     if(snapshot){
       for(const id of snapshot.children)children.add(id);
       for(const id of children){const r=s.childSessions[id];
-        if(r?.waitConfirmed&&terminalStates.has(r.state)&&!r.diagnosis&&!runningChildren.has(id)&&!snapshot.children.has(id))children.delete(id);
+        if(!assignmentChildren.has(id)&&r?.waitConfirmed&&terminalStates.has(r.state)&&!r.diagnosis&&!runningChildren.has(id)&&!snapshot.children.has(id))children.delete(id);
       }
     }
     let inventoryComplete=!!snapshot;
@@ -373,13 +416,13 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         if(s.childSessions[id]!==r||r.state!==state||r.at!==observedAt){pending.push(id);continue;}
         if(probe.ok){
           if(!r.waitConfirmed||r.diagnosis||runningChildren.has(id)){
-            const hadWork=state==='running'||r.everPending===true||!!r.diagnosis;
+            const hadWork=assignmentChildren.has(id)||state==='running'||r.everPending===true||!!r.diagnosis;
             r.waitConfirmed=true;delete r.diagnosis;runningChildren.delete(id);
             if(!terminalStates.has(state)&&state!=='missing'){r.state='quiescent';r.at=now();}
             if(hadWork){r.reconciledAt=now();await logEvent('child-quiescence-reconciled',{sessionId:id,parentID:rootID});}
             changed=true;
           }
-          if((r.reconciledAt||['succeeded','failed','interrupted'].includes(r.state))&&r.state!=='missing'&&(Math.max(r.at??0,r.reconciledAt??0))>=s.lastStartedAt)signals.push({id,r,kind:'result-ready'});
+          if((r.reconciledAt||['succeeded','failed','interrupted'].includes(r.state))&&r.state!=='missing'&&(assignmentChildren.has(id)||(Math.max(r.at??0,r.reconciledAt??0))>=s.lastStartedAt))signals.push({id,r,kind:'result-ready'});
           continue;
         }
         pending.push(id);
@@ -400,7 +443,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         }
       }
     }
-    if(changed){await save();notify();}
+    if(changed){await save();}
     if(!currentSnapshot())return {ok:false,reason:'child-probe-superseded'};
     if(rosterUnverified)return {ok:false,reason:'child-roster-unverified',childID:pending[0],pending,signals};
     if(pending.length)return {ok:false,reason:'child-still-running-or-unknown',childID:pending[0],pending,signals};
@@ -422,7 +465,10 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
     const readyKey=readyIds.length&&(status.reason==='child-still-running-or-unknown'||(nativeIdle&&['child-roster-unverified','child-inventory-error','child-inventory-unrecognized','child-inventory-incomplete-or-mismatch','child-inventory-truncated','child-wait-unavailable'].includes(status.reason)))
       ?crypto.createHash('sha256').update(JSON.stringify([id,'ready-v2',readyIds,[...(status.pending??[])].sort().map(child=>[child,s.childSessions[child]?.startedAt??0])])).digest('hex'):null;
     const readyNotice=readyKey&&!s.livenessNotices?.[readyKey];
-    if(!signals.length&&!readyNotice)return;
+    const unbound=unboundAssignments(data.scope);
+    const unboundKey=unbound.length?crypto.createHash('sha256').update(JSON.stringify([id,'unbound',unbound.map(r=>[r.id,r.assignment.token]).sort()])).digest('hex'):null;
+    const unboundNotice=unboundKey&&!s.livenessNotices?.[unboundKey];
+    if(!signals.length&&!readyNotice&&!unboundNotice)return;
     // A live sibling does not invalidate a completed sibling's result. But a
     // root still executing is never woken by diagnostics. Native idle is a
     // snapshot for this exact turn; otherwise require an independent wait.
@@ -445,17 +491,17 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       try{return safePermissionCount(await bounded(ctx.permission.list({sessionID:x.id}),3000,'liveness-child-permission'))===0?x:null;}catch{return null;}
     }));
     const current=permissionResults.filter(x=>x&&stillCurrent(x));
-    if(!valid()||(!current.length&&!readyNotice))return;
+    if(!valid()||(!current.length&&!readyNotice&&!unboundNotice))return;
     const latest=await eligibility();if(!latest.decision.ok||fingerprint(latest.scope)!==fingerprint(data.scope)||!valid()||!current.every(stillCurrent))return;
-    const keys=[...current.map(x=>incidentKey(x.id,x.r,x.kind)),...(readyNotice?[readyKey]:[])].sort();
+    const keys=[...current.map(x=>incidentKey(x.id,x.r,x.kind)),...(readyNotice?[readyKey]:[]),...(unboundNotice?[unboundKey]:[])].sort();
     s.livenessNotices??={};for(const k of keys)s.livenessNotices[k]=now();
     // Existing durable state, one notification per observed incident, not a
     // timer-driven stream of prompts. Keep notices across backend restarts.
     await save();if(!valid()||!current.every(stillCurrent))return;
     const requestID=`msg_${crypto.createHash('sha256').update('liveness:'+keys.join(':')).digest('hex').slice(0,24)}`;
-    const details=[...current.map(x=>`${x.id}: ${x.kind}${typeof x.r.jobID==='string'?` (native job ${x.r.jobID})`:''}`),...(readyNotice?[`В очереди есть независимые готовые записи (${readyIds.length}); просмотри очередь и назначь все безопасные независимые задачи, не ограничиваясь одной. Проверь реальные границы записи и разрешения. Не считай готовность по зависимостям доказательством отсутствия конфликтов.`]:[])].join('; ');
+    const details=[...(unboundNotice?[`Есть назначения без привязанной сессии (${unbound.map(r=>r.id).join(', ')}); проверь фактический запуск и результат, привяжи найденного исполнителя или зафиксируй подтверждённый сбой запуска, не назначай повторно по одному отсутствию ID.`]:[]),...current.map(x=>`${x.id}: ${x.kind}${typeof x.r.jobID==='string'?` (native job ${x.r.jobID})`:''}`),...(readyNotice?[`В очереди есть независимые готовые записи (${readyIds.length}); просмотри очередь и назначь все безопасные независимые задачи, не ограничиваясь одной. Проверь реальные границы записи и разрешения. Не считай готовность по зависимостям доказательством отсутствия конфликтов.`]:[])].join('; ');
     try{
-      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка состояния исполнителей (не поручение владельца): ${details}. Проверь нативное состояние сессии/фонового задания, последний результат и существующий Assignment. result-ready означает только завершение/покой исполнения, не VERIFIED и не подтверждение доставки. terminal-unreconciled — зафиксировано завершение хода или фонового задания, но wait не подтверждает покой; возможны фоновые инструменты. silence-unverified — нет наблюдаемой активности, это не доказательство зависания. Не отменяй по времени, не запускай дубликаты, не удаляй worktree. Если результат уже есть, используй его и обычное ревью. Если доказано, что конкретное фоновое задание осиротело и больше не выполняет никаких действий, используй только реально доступный нативный job API для закрытия; иначе сохрани Assignment и явно сообщи причину. Запусти нативными фоновыми subagent все готовые независимые задачи, которые можно безопасно выполнять сейчас; не жди общего завершения группы. Изолируй рабочие копии и общие ресурсы, соблюдай разрешения. Приоритет — порядок назначения, не глобальная блокировка. Не запускай дубликаты. Не жди неизвестного исполнителя, если независимая работа безопасна. Не публикуй служебный отчёт и не повторяй таблицу. Сообщи владельцу только существенный новый результат или конкретный вопрос, если они есть. При обычном изменении задачи сохрани краткий русский результат и фактические доказательства.`}),10000,'liveness-synthetic');
+      await bounded(ctx.session.synthetic({sessionID:id,id:requestID,delivery:'queue',resume:true,text:`Служебная сверка исполнителей (не новое поручение): ${details}. Проверь реальные native child/job, Assignment и результат. result-ready не означает приёмку; terminal-unreconciled требует проверки фоновых действий; silence-unverified не доказывает остановку. Используй готовые результаты, восстанавливай только подтверждённое прерывание; не отменяй по времени, не дублируй и не удаляй worktree. Продолжи независимую допущенную работу по AGENTS.md; не публикуй служебный отчёт.`}),10000,'liveness-synthetic');
       if(valid()){s.lastAttemptForEnd=ended;await save();}
       await logEvent('child-liveness-notice-admitted',{sessionId:id,children:current.map(x=>x.id),readyCandidates:readyNotice?readyIds.length:0,stale});
     }catch(e){await logEvent('child-liveness-notice-unconfirmed',{sessionId:id,message:safeError(e)});}
@@ -485,7 +531,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       // child started before this plugin loaded or during a stream outage.
       const children=await skipForChildren(s.armedSessionId);
       if(!children.ok){await notifyLiveness(children,cfg,data);return;}
-      if(data.decision.mode==='awaiting_children' && !children.observed){
+      if(data.decision.mode==='awaiting_children' && !children.observed&&!unboundAssignments(data.scope).length){
         await logEvent('skip-missing-child-evidence',{sessionId:s.armedSessionId});return;
       }
       const sig=fingerprint(data.scope);
@@ -515,7 +561,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       if(!finalChildren.ok)return;
       if(s.armedSessionId!==id||s.pendingOwnerPrompt||s.suspended||runningChildren.size||s.lastSucceededAt!==ended)return;
       const fresh=await eligibility();if(!fresh.decision.ok){await clear(fresh.decision.reason);return}
-      if(fresh.decision.mode==='awaiting_children' && !finalChildren.observed){
+      if(fresh.decision.mode==='awaiting_children' && !finalChildren.observed&&!unboundAssignments(fresh.scope).length){
         await logEvent('skip-missing-child-evidence',{sessionId:id});return;
       }
       // The coordinator may checkpoint a different transition while we wait.
@@ -574,21 +620,25 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       s.childCoverage=false;s.childCoverageReason='backend-restarted';s.nativeOtherBackground=false;nativeIdleFor=null;
       s.childSessions=(s.childSessions&&typeof s.childSessions==='object'&&!Array.isArray(s.childSessions))?s.childSessions:{};
       s.livenessNotices=(s.livenessNotices&&typeof s.livenessNotices==='object'&&!Array.isArray(s.livenessNotices))?s.livenessNotices:{};
+      for(const r of Object.values(s.childSessions)){r.waitConfirmed=false;delete r.reconciledAt;}
       delete s.mcpEventsSeen; delete s.reportRepair;
+      if(s.armedSessionId||Object.keys(s.childSessions).length){try{const data=await stateReader(repo);if(data.backend==='sqlite')syncAssignments(data.scope);}catch{}}
       await save();
     }
     if(typeof ctx.tool?.transform==='function'){
       try{taskRegistration=await ctx.tool.transform(editor=>editor.add({
-        name:'workflow_tasks',description:'Canonical SQLite workflow. init imports existing plans once, diagnose checks built-in driver, dispatch returns compact ready/active rows; list full queue on demand, get returns concise current task details; full:true retrieves original fields, recover safely releases a proven failed/interrupted attempt with no usable result only, add registers actual task, update uses current revision, claim reserves eligible task before native subagent (optional data.display_title/display_goal for known user-facing goal), bind records returned child, finish records actual result/next status with token, adopt recovers an existing child, checkpoint updates compact report facts, intake records owner amendment, focus sets/clears exclusive owner-directed epic (reason required), export returns consistent snapshot, integrity checks DB. presentation is an explicit owner-requested one-time display-only batch: data.rows entries {id,revision,display_title?,display_goal?,display_result?}; assigned/stale rows are skipped, no engineering changes. No raw SQL or legacy file writes. Read operations do not activate a workflow.',
-        input:{type:'object',properties:{action:{type:'string',enum:['diagnose','init','list','get','dispatch','recover','add','update','claim','bind','finish','adopt','checkpoint','intake','focus','export','integrity','presentation']},canonical_root:{type:'string'},id:{type:['string','null']},revision:{type:'integer'},data:{type:'object',additionalProperties:true},role:{type:'string',enum:['Builder','Reviewer','DevOps']},token:{type:'string'},child_session:{type:'string'},worktree:{type:'string'},write_scope:{type:'string'},reason:{type:'string'},checkpoint:{type:'string'},full:{type:'boolean'}},required:['action','canonical_root'],additionalProperties:false},options:{codemode:true},
+        name:'workflow_tasks',description:'Canonical task/assignment API. begin initializes once and returns dispatch; dispatch shows ready/active, get reads current revision/token (full:true for original fields), list/export/integrity/diagnose on demand. add registers actual work; claim reserves admitted stage before native subagent; bind records actual child; finish records actual result; recover requires verified failed child without usable result; adopt records existing child. update reconciles actual state, focus/intake record owner decisions, checkpoint records current facts. with_next:true on add/update/finish/recover returns next dispatch without another call. DONE requires matching delivery.acceptance and all mandatory scenarios. presentation is explicit owner-requested metadata-only batch. See planning.md, acceptance.md, reporting.md. Read-only calls never initialize.',
+        input:{type:'object',properties:{action:{type:'string',enum:['diagnose','begin','init','list','get','dispatch','recover','add','update','claim','bind','finish','adopt','checkpoint','intake','focus','export','integrity','presentation']},canonical_root:{type:'string'},id:{type:['string','null']},revision:{type:'integer'},data:{type:'object',additionalProperties:true},role:{type:'string',enum:['Builder','Reviewer','DevOps']},token:{type:'string'},child_session:{type:'string'},worktree:{type:'string'},write_scope:{type:'string'},reason:{type:'string'},checkpoint:{type:'string'},full:{type:'boolean'},with_next:{type:'boolean',description:'For add/update/finish/recover, include next dispatch in same transaction.'},owner_amendment_id:{type:'string',description:'Only explicit linked reconciled owner input superseding mandatory acceptance in update.'}},required:['action','canonical_root'],additionalProperties:false},options:{codemode:true},
         execute:async(input,toolContext)=>{
-          let phase='preflight';try{
+          let phase='preflight',start=now(),storageAt=null,operationID=crypto.randomUUID().slice(0,12);try{
+          await logEvent('workflow-tool-start',{sessionId:toolContext.sessionID,instanceID,operationID,action:input.action});
           if(typeof input.canonical_root!=='string'||!path.isAbsolute(input.canonical_root)||normalizePath(path.resolve(input.canonical_root))!==normalizePath(repo))throw Error('Canonical planning root differs from this plugin location');
           const current=await config();if(disposed){await logEvent('workflow-tool-stale-instance',{sessionId:toolContext.sessionID,instanceID,action:input.action});throw Error('WORKFLOW_TOOL_STALE: disposed tool instance; no transaction started. Refresh native tool registration; do not blindly retry mutations.');}if(current.dryRun)throw Error('WORKFLOW_DRY_RUN: no transaction started.');
           const sid=toolContext.sessionID;const raw=await toolSession(sid);const info=raw?.data??raw;
           const readOnly=['diagnose','list','get','dispatch','export','integrity'].includes(input.action);
           if(!info||!sessionMatches(info,sid,repo,String(info.agent||'')))throw Error('workflow_tasks requires verified primary session in canonical project');
           if(!readOnly&&String(info.agent||verifiedAgents.get(sid)||'').toLowerCase()!==current.agent.toLowerCase())throw Error('Only the configured Orchestrator can mutate workflow state');
+          let nativeParent=null;
           if(['adopt','bind'].includes(input.action)){
             const childRaw=await bounded(ctx.session.get({sessionID:input.child_session}),10000,'workflow-child');const child=childRaw?.data??childRaw;
             if(!child||child.id!==input.child_session||!child.parentID)throw Error('Not a verified existing child session');
@@ -596,6 +646,7 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
             // Old primary after restart may own a child: check its canonical parent.
             const parentRaw=await bounded(ctx.session.get({sessionID:child.parentID}),10000,'workflow-child-parent');const parent=parentRaw?.data??parentRaw;
             if(!sessionMatches(parent,child.parentID,repo,current.agent))throw Error('Child does not belong to a verified coordinator of this project');
+            nativeParent=child.parentID;
           }
           let recovery=null;
           if(input.action==='recover'){
@@ -608,10 +659,27 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
             recovery={child:cid,revision:old.revision,token:old.assignment.token};
           }
           if(disposed){await logEvent('workflow-tool-stale-instance',{sessionId:sid,instanceID,action:input.action});throw Error('WORKFLOW_TOOL_STALE: tool instance disposed before transaction; refresh native tool registration.');}
-          phase='storage';const rawResult=await workflowAction(repo,input,{sessionID:sid,recovery});phase='response';if(!readOnly)notify();
-          const result=input.full||!['get','add','update','claim','bind','finish','adopt','recover'].includes(input.action)?rawResult:compactTaskResult(rawResult);
+          phase='storage';storageAt=now();const maintenance={};const operationResult=await workflowAction(repo,input,{sessionID:sid,recovery,nativeParent,maintenance});const rawResult=input.with_next?operationResult.task:operationResult;phase='response';
+          if(['bind','adopt'].includes(input.action)&&rawResult.assignment?.child_session){const a=rawResult.assignment;assignmentChildren.set(a.child_session,{parent:nativeParent,role:a.role,token:a.token});const r=rememberChild(a.child_session);r.parentID=nativeParent;r.role=a.role;r.assignmentToken=a.token;await save();}
+          await logEvent('workflow-tool-return',{sessionId:sid,instanceID,operationID,action:input.action,elapsedMs:now()-start,storageMs:now()-storageAt,mutationCommitted:!readOnly});
+          const dispatch=input.with_next?operationResult.next:['begin','dispatch'].includes(input.action)?rawResult:null;
+          if(dispatch){
+            const obs=new Map(reportObserved().map(r=>[r.id,r]));
+            dispatch.active=dispatch.active.map(row=>({...row,assignment_observation:row.assignment?.child_session?(obs.get(row.assignment.child_session)??{state:'unobserved'}):{state:'unbound'}}));
+          }
+          if(['finish','recover'].includes(input.action)&&!rawResult.assignment){for(const [cid,binding] of assignmentChildren)if(binding.token===input.token){assignmentChildren.delete(cid);if(s.childSessions[cid]?.parentID!==s.armedSessionId){delete s.childSessions[cid];liveObserved.delete(cid);runningChildren.delete(cid);}break;}}
+          const task=input.full||!['get','add','update','claim','bind','finish','adopt','recover'].includes(input.action)?rawResult:compactTaskResult(rawResult);
+          const result=input.with_next?{task,next:dispatch}:task;
+          // On work entry or actual DONE, retry only opted-in disposable scratch.
+          // Do not run on GUI, ordinary reads, every tool, recovery or a failed mutation.
+          if(maintenance.closedTaskIds?.length){
+            try{
+              const cleanup=await sweepClosedScratch(repo,pluginDir,maintenance.closedTaskIds);
+              if(cleanup){const retained=cleanup.retained??[],legacy=cleanup.legacy_review??[];result.cleanup={removed:cleanup.removed,retained:retained.length,legacy_review:legacy.length,...(cleanup.error?{error:cleanup.error}:{}),...((retained.length||legacy.length)?{details:'Use workflow_housekeeping.py inventory --repo <canonical root> --all-paths or unit-check for exact retained paths; never delete without verified ownership/idle/evidence.'}:{})};await logEvent('workflow-cleanup',{removed:cleanup.removed,retained:retained.length,legacy:legacy.length,error:!!cleanup.error});}
+            }catch(e){result.cleanup={error:safeError(e),removed:0};}
+          }
           return {structured:result,content:[{type:'text',text:JSON.stringify(result)}]};
-          }catch(e){const category=errorCategory({error:e});const detail={at:now(),event:'workflow_tasks.error',tool:'workflow_tasks',category,action:input.action,phase,instanceID};rememberDiagnostic(toolContext.sessionID,{last:detail});await logEvent('workflow-tool-error',{sessionId:toolContext.sessionID,...detail});notify();throw e;}
+          }catch(e){const category=errorCategory({error:e});const detail={at:now(),event:'workflow_tasks.error',tool:'workflow_tasks',category,action:input.action,phase,instanceID,operationID,elapsedMs:now()-start,storageMs:storageAt===null?null:now()-storageAt};rememberDiagnostic(toolContext.sessionID,{last:detail});await logEvent('workflow-tool-error',{sessionId:toolContext.sessionID,...detail});throw e;}
         }
       }));}catch(e){await logEvent('workflow-task-tool-unavailable',{message:safeError(e)});}
     }
@@ -630,10 +698,10 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
             retries=0;
             await onEvent(event);
           }
-          if(!disposed){telemetry.markGap();nativeIdleFor=null;s.childCoverage=false;s.childCoverageReason='event-stream-ended';
+          if(!disposed){telemetry.markGap();liveObserved.clear();nativeIdleFor=null;s.childCoverage=false;s.childCoverageReason='event-stream-ended';
             await save();await logEvent('event-stream-ended');}
         }catch(e){
-          if(!disposed){telemetry.markGap();nativeIdleFor=null;s.childCoverage=false;s.childCoverageReason='event-stream-error';
+          if(!disposed){telemetry.markGap();liveObserved.clear();nativeIdleFor=null;s.childCoverage=false;s.childCoverageReason='event-stream-error';
             await save();await logEvent('event-stream-error',{message:safeError(e)});}
         }
         if(disposed)break;
@@ -642,13 +710,15 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
         retries++;
         const delay=Math.min(30000,1000*2**Math.min(retries,5));
         await new Promise(resolve=>{
-          const timer=setTimeout(resolve,delay);
-          eventController.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve()},{once:true});
+          const signal=eventController.signal;if(signal.aborted){resolve();return;}
+          const done=()=>{clearTimeout(reconnectTimer);signal.removeEventListener('abort',done);resolve();};
+          const reconnectTimer=setTimeout(done,delay);
+          signal.addEventListener('abort',done,{once:true});
         });
       }
     })();
     if(cfg.enabled)timer=setIntervalFn(()=>{void check('timer')},cfg.pollMs);
-    await logEvent('plugin-loaded',{version:'7.3.0',instanceID,continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:false,reporterModelEnabled:false,dashboardEnabled:cfg.reportEnabled,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
+    await logEvent('plugin-loaded',{version:'8.0.0',instanceID,continuationEnabled:cfg.enabled,reportEnabled:cfg.reportEnabled,reportRegistered:false,reporterModelEnabled:false,dashboardEnabled:cfg.reportEnabled,dryRun:cfg.dryRun,sessionTracking:'model-context-and-execution-events'});
     return async()=>{
       disposed=true;ready=false;
       if(timer!==null)clearIntervalFn(timer);
@@ -657,20 +727,37 @@ export async function startGuard(ctx,{pluginDir,logger,now=()=>Date.now(),setInt
       await logEvent('plugin-disposing',{instanceID});
       // Remove tool immediately instead of waiting for unrelated hooks; stale callbacks still fail closed.
       await Promise.allSettled([taskRegistration,promptRegistration,contextRegistration,idleRegistration].map(r=>Promise.resolve().then(()=>r?.dispose?.())));
-      assistantTexts.clear();diagnostics.clear();toolRoutes.clear();sessionLookups.clear();telemetry.reset();
+      assistantTexts.clear();answerLoads.clear();diagnostics.clear();toolRoutes.clear();sessionLookups.clear();telemetry.reset();
     };
   }
-  async function dashboard(id){
+  async function dashboard(id,options={}){
     if(disposed||!(await config()).reportEnabled)throw Error('Dashboard unavailable');
-    const raw=await bounded(ctx.session.get({sessionID:id}),10000,'dashboard-session');const info=raw?.data??raw;
-    const loc=info?.directory??info?.location?.directory;
-    if(!loc||!sessionMatches(info,id,repo,String(info.agent||'')))throw Error('Dashboard requires verified primary session in its canonical project');
-    // Context is read at most once per session on first panel access if native text has not yet arrived.
-    // It is local native history, never a new model request. Ignore tool/reasoning content.
-    verifiedAgents.set(id,String(info.agent??''));
-    const answer=await latestAssistantText(assistantTexts,id,ctx,now,bounded,{background:true,onChange:notify});
+    const requested=id,seen=new Set();let info,firstLocation;
+    // Resolve only actual native ancestry. No arbitrary client-supplied path, no
+    // access to another project's DB from a worktree instance. A redirect is read-only.
+    for(;;){
+      if(typeof id!=='string'||!id||seen.has(id)||seen.size>=64)throw Error('Dashboard session ancestry is invalid');
+      seen.add(id);const raw=await toolSession(id);info=raw?.data??raw;
+      if(!info||info.id!==id)throw Error('Dashboard requires verified primary session in its canonical project');
+      if(seen.size===1)firstLocation=info.directory??info.location?.directory;
+      if(!info.parentID)break;
+      id=info.parentID;
+    }
+    const loc=info.directory??info.location?.directory;
+    if(typeof loc!=='string'||!path.isAbsolute(loc)||!sessionMatches(info,id,loc,String(info.agent||'')))throw Error('Dashboard requires verified primary session in its canonical project');
+    const rootHere=normalizePath(loc)===normalizePath(repo);
+    if(requested!==id){
+      if(!rootHere&&(typeof firstLocation!=='string'||normalizePath(firstLocation)!==normalizePath(repo)))throw Error('Dashboard requires verified child location');
+      if(disposed)throw Error('Dashboard unavailable');
+      return {text:'Основная сессия проекта',usage:'',route:JSON.stringify({sessionID:id,directory:loc})};
+    }
+    if(!rootHere)throw Error('Dashboard requires verified primary session in its canonical project');
+    if(disposed)throw Error('Dashboard unavailable');
+    // No full session history RPC from the dashboard. Last answer comes from normal native text events.
+    const answer=await currentAnswer(id);
+    if(disposed)throw Error('Dashboard unavailable');
     const usage=telemetry.usage(id);
-    return dashboardReader.snapshot({sessionID:id,observed:id===s.armedSessionId?reportObserved():[],answer,usage,diagnostics:diagnostics.get(id)??null,childDiagnostics:id===s.armedSessionId?reportObserved().map(r=>({id:r.id,...diagnostics.get(r.id)})):[]});
+    const started=now();try{const result=await dashboardReader.snapshot({sessionID:id,observed:reportObserved().filter(r=>id===s.armedSessionId||assignmentChildren.has(r.id)),answer,usage,diagnostics:diagnostics.get(id)??null,childDiagnostics:reportObserved().filter(r=>id===s.armedSessionId||assignmentChildren.has(r.id)).map(r=>({id:r.id,...diagnostics.get(r.id)}))},options);if(now()-started>=1000)await logEvent('dashboard-rpc-slow',{sessionId:id,instanceID,elapsedMs:now()-started,detailed:!!options.detailed});return result;}catch(e){await logEvent('dashboard-rpc-failed',{sessionId:id,instanceID,elapsedMs:now()-started,category:errorCategory({error:e}),message:safeError(e)});throw e;}
   }
   return {init,check,onEvent,modelContext,promptAdmission,dashboard,getState:()=>({...s})};
 }

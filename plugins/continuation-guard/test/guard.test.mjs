@@ -734,7 +734,7 @@ test('v4.1 one real task in a previously empty project arms from BOM files and c
  try{
   const originalGet=h.ctx.session.get;h.ctx.session.get=async x=>({data:await originalGet(x)});
   const ctx={sessionID:'ses_root',agent:'Orchestrator',system:[]};
-  await h.hooks.context(ctx);assert.equal(h.guard.getState().armedSessionId,null);assert.match(ctx.system[0].text,/authorized engineering initialize workflow once/);
+  await h.hooks.context(ctx);assert.equal(h.guard.getState().armedSessionId,null);assert.match(ctx.system[0].text,/authorized work use workflow_tasks begin\/dispatch/);
   const sc=path.join(h.repo,'plans','progress_scope.json'),wf=path.join(h.repo,'plans','workflow_state.md');
   await fs.writeFile(sc,'\uFEFF'+JSON.stringify(scope));await fs.writeFile(wf,'\uFEFFStatus: in_progress\r\nHuman gate: none\r\nNext execution: runnable\r\nProduction: not applicable — Локальное исправление.');
   await h.markRunning();assert.equal(h.guard.getState().armedSessionId,'ses_root');
@@ -864,3 +864,94 @@ test('v6 dashboard reads real SQLite without arming, rejects a child and another
  test('v7.1 parallel Code Mode reads and stale registration fail closed',async()=>{const h=await harness({reportFixture:true,nativeStorage:true,noScope:true,noCheckpoint:true});try{const tool=(action,args={})=>h.taskTool.execute({canonical_root:h.repo,action,...args},{sessionID:'ses_root'});await tool('init');await tool('add',{id:'A',data:{title:'A'}});assert.equal(h.taskTool.options.codemode,true);let n=0;const get=h.ctx.session.get;h.ctx.session.get=async x=>{n++;await new Promise(r=>setTimeout(r,10));return get(x)};const out=await Promise.allSettled([tool('get',{id:'A'}),tool('get',{id:'missing'}),tool('get',{id:'A'})]);assert.equal(out[0].status,'fulfilled');assert.equal(out[2].status,'fulfilled');assert.equal(n,1);await h.dispose();await assert.rejects(tool('get',{id:'A'}),/WORKFLOW_TOOL_STALE/);}finally{await h.cleanup()}});
 
 test('v7.2 dashboard projects human goal/result and raw facts separately; GUI read is not a write',async()=>{const h=await harness({nativeStorage:true,reportFixture:true});try{const tool=input=>h.taskTool.execute({canonical_root:h.repo,...input},{sessionID:'ses_root'});await tool({action:'init'});await tool({action:'add',id:'HUMAN-01',data:{title:'Technical title',description:'Raw English description',result:'Raw result',display_title:'Понятное название',display_goal:'Пользовательская цель',display_result:'Проверка выполнена'}});const before=(await tool({action:'export'})).structured;const r=JSON.parse((await h.guard.dashboard('ses_root')).dashboard).rows[0];assert.equal(r.title,'Понятное название');assert.equal(r.originalTitle,'Technical title');assert.equal(r.description,'Raw English description');assert.equal(r.displayGoal,'Пользовательская цель');assert.equal(r.displayResult,'Проверка выполнена');assert.equal(r.result,'Raw result');assert.deepEqual((await tool({action:'export'})).structured,before);}finally{await h.cleanup()}});
+
+test('v7.4 GUI resolves native child ancestry, returns only canonical route, rejects foreign and cyclic requests',async()=>{
+ const h=await harness({nativeStorage:true,reportFixture:true});try{
+  const tool=input=>h.taskTool.execute({canonical_root:h.repo,...input},{sessionID:'ses_root'});await tool({action:'init'});await tool({action:'add',id:'A',data:{title:'Canonical task'}});
+  const childDir=path.join(h.repo,'isolated-worktree');const foreign=path.join(h.repo,'unrelated');const rows={ses_root:{id:'ses_root',agent:'Orchestrator',location:{directory:h.repo}},child:{id:'child',parentID:'ses_root',location:{directory:childDir}},nested:{id:'nested',parentID:'child',location:{directory:childDir}},cycle:{id:'cycle',parentID:'cycle',directory:childDir},stranger:{id:'stranger',directory:foreign},foreignChild:{id:'foreignChild',parentID:'stranger',directory:foreign}};
+  h.ctx.session.get=async({sessionID})=>rows[sessionID];
+  const before=(await tool({action:'export'})).structured;
+  const r=await h.guard.dashboard('nested');assert.deepEqual(JSON.parse(r.route),{sessionID:'ses_root',directory:h.repo});assert.equal(r.dashboard,undefined);
+  const other=await startGuard({...h.ctx,location:{directory:childDir}},{pluginDir:path.join(h.repo,'guard'),logger:async()=>{}});
+  assert.deepEqual(JSON.parse((await other.dashboard('child')).route),{sessionID:'ses_root',directory:h.repo});
+  await assert.rejects(h.guard.dashboard('stranger'),/canonical project/);await assert.rejects(h.guard.dashboard('foreignChild'),/verified child location/);await assert.rejects(h.guard.dashboard('cycle'),/ancestry/);
+  assert.equal(JSON.parse((await h.guard.dashboard('ses_root')).dashboard).rows[0].id,'A');assert.deepEqual((await tool({action:'export'})).structured,before);assert.equal(h.guard.getState().armedSessionId,null);
+ }finally{await h.cleanup()}
+});
+
+test('v7.4 persisted running child is not fresh GUI evidence after restart; native restart restores display only',async()=>{
+ const h=await harness({reportFixture:true});try{
+  await h.markRunning();await h.guard.onEvent({type:'session.execution.started',data:{sessionID:'child',parentID:'ses_root',agent:'Builder'}});
+  assert.equal(h.guard.getState().childSessions.child.state,'running');await h.dispose();
+  const next=await startGuard(h.ctx,{pluginDir:path.join(h.repo,'guard'),logger:async()=>{},now:()=>200000,setIntervalFn:()=>0,clearIntervalFn:()=>{}});const dispose=await next.init();try{
+   const first=JSON.parse((await next.dashboard('ses_root')).dashboard);assert.equal(first.orphans.find(x=>x.id==='child')?.state,'observed');assert.equal(next.getState().childSessions.child.state,'running');
+   await next.onEvent({type:'session.execution.started',data:{sessionID:'child',parentID:'ses_root',agent:'Builder'}});const second=JSON.parse((await next.dashboard('ses_root')).dashboard);assert.equal(second.orphans.find(x=>x.id==='child')?.state,'running');
+  }finally{await dispose()}
+ }finally{await fs.rm(h.repo,{recursive:true,force:true})}
+});
+
+test('v7.4 diagnostics distinguish billing, interruption, transport and 429',async()=>{
+ const {errorCategory,nativeDiagnostic}=await import('../dashboard.mjs');
+ assert.equal(errorCategory({error:{statusCode:403,message:'insufficient balance',type:'billing_error'}}),'billing');assert.equal(errorCategory({error:{message:'Tool execution interrupted: execute'}}),'interrupted');assert.equal(errorCategory({error:{message:'ClientError: Transport: network error'}}),'transport');assert.equal(errorCategory({error:{statusCode:429,message:'too many requests'}}),'rate-limit');assert.equal(errorCategory({error:{statusCode:403,message:'permission denied'}}),'permission');
+ assert.equal(nativeDiagnostic('session.execution.interrupted',{},1).interruptions,1);assert.equal(nativeDiagnostic('session.execution.failed',{error:{message:'insufficient balance'}},1).billingErrors,1);assert.equal(nativeDiagnostic('session.execution.failed',{error:{message:'network error'}},1).transportErrors,1);
+});
+
+test('v7.7 handoff retains actual assigned child across primary sessions and processes old-parent terminal events',async()=>{
+ const h=await harness({nativeStorage:true,reportFixture:true,noScope:true,noCheckpoint:true});try{
+  const root='ses_root',next='ses_new_root',child='ses_assigned';
+  h.ctx.session.get=async({sessionID})=>({id:sessionID,agent:sessionID===child?'Builder':'Orchestrator',directory:h.repo,...(sessionID===child?{parentID:root}:{})});
+  const call=async(action,args={},sid=root)=>(await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:sid})).structured;
+  await call('init');let a=await call('add',{id:'ASSIGNED',data:{title:'Работа'}});await h.markRunning();
+  a=await call('claim',{id:a.id,revision:a.revision,role:'Builder'});a=await call('bind',{id:a.id,revision:a.revision,token:a.assignment.token,child_session:child});
+  assert.equal(a.assignment.native_parent_session,root);
+  await h.guard.onEvent({type:'session.execution.started',properties:{sessionID:child,parentID:root,agent:'Builder'}});
+  await h.hooks.context({sessionID:next,agent:'Orchestrator'});
+  assert.equal(h.guard.getState().armedSessionId,next);
+  const snap=JSON.parse((await h.guard.dashboard(next)).dashboard);assert.equal(snap.active.find(r=>r.id===a.id).worker.state,'running');
+  assert.equal((await call('dispatch',{},next)).active[0].assignment_observation.state,'running');
+  await h.guard.onEvent({type:'session.execution.succeeded',properties:{sessionID:child,parentID:root}});
+  assert.equal((await call('dispatch',{},next)).active[0].assignment_observation.state,'succeeded');
+  assert.equal((await call('get',{id:a.id},next)).assignment.token,a.assignment.token);
+  await assert.rejects(call('claim',{id:a.id,revision:a.revision,role:'Builder'},next),/Already assigned/);
+ }finally{await h.cleanup()}
+});
+test('v7.7 new primary restores bound assignments from SQLite without pretending liveness, real events restore it',async()=>{
+ const h=await harness({nativeStorage:true,reportFixture:true,noScope:true,noCheckpoint:true});try{
+  const root='ses_root',old='ses_old_root',child='ses_old_child';h.ctx.session.get=async({sessionID})=>({id:sessionID,agent:sessionID===child?'Builder':'Orchestrator',directory:h.repo,...(sessionID===child?{parentID:old}:{})});
+  const call=async(action,args={},sid=old)=>(await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:sid})).structured;
+  await call('init');let a=await call('add',{id:'OLD',data:{title:'Работа'}});a=await call('claim',{id:a.id,revision:a.revision,role:'Builder'});a=await call('bind',{id:a.id,revision:a.revision,token:a.assignment.token,child_session:child});
+  await h.markRunning();const dispatch=()=>call('dispatch',{},root);
+  assert.equal((await dispatch()).active[0].assignment_observation.state,'observed');
+  await h.guard.onEvent({type:'session.tool.called',properties:{sessionID:child,toolName:'shell',toolCallID:'1'}});
+  assert.equal((await dispatch()).active[0].assignment_observation.state,'running');
+  await h.guard.onEvent({type:'session.execution.interrupted',properties:{sessionID:child,parentID:old}});
+  assert.equal((await dispatch()).active[0].assignment_observation.state,'interrupted');
+  assert.equal((await call('get',{id:a.id},root)).assignment.child_session,child);
+ }finally{await h.cleanup()}
+});
+test('v7.7 scoped human gate permits processing unrelated existing assignment even when no new task is ready',()=>{
+ const scope={schema:baseScope().schema,storage_backend:'sqlite',tasks:[{id:'gate',status:'BLOCKED'},{id:'busy',status:'REVIEW',assignment:{token:'x',child_session:'child'}}]};
+ const header='Status: blocked\nHuman gate: task (gate)\nNext execution: none';
+ assert.equal(evaluateWork(scope,header).ok,true);assert.equal(evaluateWork(scope,header.replace('task (gate)','permission')).ok,false);
+ scope.tasks[1].assignment=null;scope.tasks[1].status='BLOCKED';assert.equal(evaluateWork(scope,header).ok,false);
+});
+test('v7.7 unbound reservation after lost launch is exposed, not released automatically',async()=>{
+ const h=await harness({nativeStorage:true,reportFixture:true,noScope:true,noCheckpoint:true});try{
+  const call=async(action,args={})=>(await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:'ses_root'})).structured;
+  await call('init');let a=await call('add',{id:'UNBOUND',data:{title:'Задача'}});a=await call('claim',{id:a.id,revision:a.revision,role:'Builder'});await call('checkpoint',{checkpoint:'Status: in_progress\nHuman gate: none\nNext execution: awaiting_children'});await h.markRunning();
+  assert.equal((await call('dispatch')).active[0].assignment_observation.state,'unbound');
+  h.setTime(120000);await h.ended();await h.hooks['experimental.idle']({sessionID:'ses_root',background:[]});h.setTime(200000);await h.guard.check();
+  assert.equal(h.admissions.length,1);assert.equal((await call('get',{id:a.id})).assignment.token,a.assignment.token);
+ }finally{await h.cleanup()}
+});
+
+test('v8 native begin and with_next expose actual next dispatch, same permissions and no side effects on advice',async()=>{
+ const h=await harness({nativeStorage:true,reportFixture:true,noScope:true,noCheckpoint:true});try{
+  const call=async(action,args={},sid='ses_root')=>(await h.taskTool.execute({action,canonical_root:h.repo,...args},{sessionID:sid})).structured;
+  assert.equal((await call('diagnose')).exists,false);await assert.rejects(call('dispatch'),/No workflow DB/);
+  const old=h.ctx.session.get;h.ctx.session.get=async({sessionID})=>({id:sessionID,agent:'Build',directory:h.repo});await assert.rejects(call('begin'),/Only the configured Orchestrator/);h.ctx.session.get=old;
+  const first=await call('begin');assert.equal(first.total,0);const a=await call('add',{id:'A',data:{title:'A'},with_next:true});assert.equal(a.task.id,'A');assert.equal(a.next.ready[0].id,'A');
+  const claimed=await call('claim',{id:'A',revision:a.task.revision,role:'Builder'});const d=await call('begin');assert.equal(d.active[0].assignment.token,claimed.assignment.token);assert.equal(d.active[0].assignment_observation.state,'unbound');
+  const f=await call('finish',{id:'A',revision:claimed.revision,token:claimed.assignment.token,reason:'Verified failed dispatch',data:{status:'READY'},with_next:true});assert.equal(f.task.status,'READY');assert.equal(f.next.ready[0].id,'A');assert.equal(f.next.active.length,0);
+ }finally{await h.cleanup()}
+});
